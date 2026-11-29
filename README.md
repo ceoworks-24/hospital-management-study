@@ -100,10 +100,22 @@ gh api -X POST repos/ceoworks-24/hospital-management-study/pages \
 - 교차학습 세션에서 유형 혼합(카드/OX/4지선다/빈칸), 정답 처리, 평가 저장
 - 노트 키워드 가리기/빈칸 공개, 플래시카드 뒤집기, 퀴즈 정답 표시
 - AI 생성 흐름(Gemini 응답 모킹) → 미리보기 수정 → 저장 → 자료함 반영
-- 설정: 키 저장, 연결 테스트, JSON 내보내기
-- PWA: manifest 200, 서비스 워커 등록 및 캐시
+- 설정: 키 저장, 연결 테스트, JSON 내보내기/가져오기
+- PWA: manifest 200, 서비스 워커 등록 및 캐시, 오프라인 재로드
 - 스크린샷 `live_home.png`, `live_study.png`
+
+**2026-11-29 라이브 검증 결과: 73 / 73 통과** (https://ceoworks-24.github.io/hospital-management-study/)
+
+실제 Gemini 키로는 생성하지 않았고, 응답을 모킹해 UI 흐름을 검증했습니다. 브라우저에서
+`generativelanguage.googleapis.com`으로 직접 요청이 가능한지(응답 CORS 허용)는 잘못된 키로
+호출해 400 `API key not valid` 응답을 읽는 것으로 확인했습니다.
 
 ```bash
 python3 tools/verify_live.py
 ```
+
+## 배포 시 참고
+
+GitHub Pages는 저장소 Settings → Pages에서 **Deploy from a branch: main / (root)** 로 켭니다.
+Pickle의 GitHub 연결은 저장소 생성·Pages 설정 권한이 없어, 이 두 단계는 저장소 소유자가 직접 했습니다.
+이후 코드 수정은 `main`에 push하면 자동으로 다시 빌드됩니다(약 30초).
