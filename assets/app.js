@@ -177,7 +177,7 @@
   function itemsOfDeck(deck) {
     var out = [];
     deck.cards.forEach(function (c) { out.push({ key: 'c:' + deck.id + ':' + c.id, deckId: deck.id, kind: 'card', refId: c.id }); });
-    deck.quizzes.forEach(function (q) { out.push({ key: 'q:' + deck.id + ':' + q.id, deckId: deck.id, kind: q.type === 'ox' ? 'ox' : 'mc', refId: q.id }); });
+    deck.quizzes.forEach(function (q) { out.push({ key: 'q:' + deck.id + ':' + q.id, deckId: deck.id, kind: q.type === 'ox' ? 'ox' : (q.type === 'scenario' ? 'scenario' : 'mc'), refId: q.id }); });
     deck.notes.forEach(function (n) { out.push({ key: 'n:' + deck.id + ':' + n.id, deckId: deck.id, kind: 'note', refId: n.id }); });
     return out;
   }
@@ -258,7 +258,7 @@
     return itemsOfDeck(deck).filter(function (it) { return isDue(it.key); }).length;
   }
   function activityText(entry) {
-    var label = { card: '플래시카드', ox: 'O/X 퀴즈', mc: '4지선다 퀴즈', note: '핵심 노트 빈칸' }[entry.kind] || '학습';
+    var label = { card: '플래시카드', ox: 'O/X 퀴즈', mc: '4지선다 퀴즈', scenario: '시나리오 퀴즈', note: '핵심 노트 빈칸' }[entry.kind] || '학습';
     var rate = { again: '다시 보기', hard: '애매함', easy: '완벽함' }[entry.rating] || '';
     var deck = deckById(entry.deckId);
     return '<b>' + esc(deck ? deck.title : '주제') + '</b> · ' + label + ' ' + rate;
@@ -490,7 +490,9 @@
     } else {
       if (!deck.quizzes.length) h += '<p class="muted">퀴즈가 없어요.</p>';
       deck.quizzes.forEach(function (q) {
-        h += '<div class="quiz-row"><span class="qtype ' + (q.type === 'ox' ? 'ox' : 'mc') + '">' + (q.type === 'ox' ? 'O/X' : '4지선다') + '</span><p class="q">' + esc(q.q) + '</p></div>';
+        var qc = q.type === 'ox' ? 'ox' : (q.type === 'scenario' ? 'scenario' : 'mc');
+        var ql = q.type === 'ox' ? 'O/X' : (q.type === 'scenario' ? '시나리오' : '4지선다');
+        h += '<div class="quiz-row"><span class="qtype ' + qc + '">' + ql + '</span><p class="q">' + esc(q.q) + '</p></div>';
       });
       if (deck.quizzes.length) h += '<button class="btn primary" style="margin-top:12px" data-act="start-deck-quiz" data-deck="' + deck.id + '">' + icon('quiz', 16) + '퀴즈 풀기</button>';
     }
@@ -619,9 +621,10 @@
     var quizBody = '';
     d.quizzes.forEach(function (q, i) {
       var isOx = q.type === 'ox';
+      var isSc = q.type === 'scenario';
       quizBody += '<div class="prev-item" style="display:block">' +
         '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
-          '<span class="qtype ' + (isOx ? 'ox' : 'mc') + '">' + (isOx ? 'O/X' : '4지선다') + '</span>' +
+          '<span class="qtype ' + (isOx ? 'ox' : (isSc ? 'scenario' : 'mc')) + '">' + (isOx ? 'O/X' : (isSc ? '시나리오' : '4지선다')) + '</span>' +
           '<button class="iconbtn plain" style="margin-left:auto" data-act="prev-del" data-group="quizzes" data-idx="' + i + '" aria-label="퀴즈 삭제">' + icon('x', 15) + '</button>' +
         '</div>' +
         '<input class="input" style="padding:7px 9px;font-size:12px;margin-bottom:6px" data-p="quizzes.' + i + '.q" value="' + esc(q.q) + '" aria-label="퀴즈 문제">';
@@ -750,7 +753,7 @@
   /* ============================================================
      학습 세션
      ============================================================ */
-  var TYPE_LABEL = { card: '플래시카드', ox: 'O/X', mc: '4지선다', note: '빈칸 채우기' };
+  var TYPE_LABEL = { card: '플래시카드', ox: 'O/X', mc: '4지선다', scenario: '시나리오', note: '빈칸 채우기' };
 
   function startSession(opts) {
     var pool;
@@ -761,13 +764,13 @@
     } else if (opts.mode === 'cards' && !opts.deckId) {
       pool = allItems().filter(function (it) { return it.kind === 'card'; });
     } else if (opts.mode === 'quiz' && !opts.deckId) {
-      pool = allItems().filter(function (it) { return it.kind === 'ox' || it.kind === 'mc'; });
+      pool = allItems().filter(function (it) { return it.kind === 'ox' || it.kind === 'mc' || it.kind === 'scenario'; });
     } else if (opts.deckId) {
       var deck = deckById(opts.deckId);
       if (!deck) return;
       pool = itemsOfDeck(deck).filter(function (it) {
         if (opts.mode === 'cards') return it.kind === 'card';
-        if (opts.mode === 'quiz') return it.kind === 'ox' || it.kind === 'mc';
+        if (opts.mode === 'quiz') return it.kind === 'ox' || it.kind === 'mc' || it.kind === 'scenario';
         return true;
       });
     }
@@ -778,9 +781,9 @@
     }
     // 유형을 섞어서(교차학습) 배치하고, 한 세션은 최대 12개
     pool = shuffle(pool);
-    var byKind = { card: [], ox: [], mc: [], note: [] };
-    pool.forEach(function (it) { byKind[it.kind].push(it); });
-    var queue = [], kinds = ['card', 'ox', 'mc', 'note'].filter(function (k) { return byKind[k].length; });
+    var byKind = { card: [], ox: [], mc: [], scenario: [], note: [] };
+    pool.forEach(function (it) { if (byKind[it.kind]) byKind[it.kind].push(it); });
+    var queue = [], kinds = ['card', 'ox', 'scenario', 'mc', 'note'].filter(function (k) { return byKind[k].length; });
     var idxMap = {};
     kinds.forEach(function (k) { idxMap[k] = 0; });
     var guard = 0;
@@ -890,7 +893,7 @@
     var answered = s.chosen != null;
     var isOx = q.type === 'ox';
     var h = '<p class="quiz-q">' + esc(q.q) + '</p>' +
-      '<p class="quiz-sub">' + (isOx ? '맞으면 O, 틀리면 X를 고르세요.' : '가장 알맞은 보기를 하나 고르세요.') + '</p>' +
+      '<p class="quiz-sub">' + (isOx ? '맞으면 O, 틀리면 X를 고르세요.' : (q.type === 'scenario' ? '실무 상황에서 가장 알맞은 대응을 고르세요.' : '가장 알맞은 보기를 하나 고르세요.')) + '</p>' +
       '<div class="opts">';
     q.options.forEach(function (o, i) {
       var cls = 'opt' + (isOx ? ' oxtype' : '');
@@ -968,7 +971,7 @@
         type: 'ARRAY', items: {
           type: 'OBJECT',
           properties: {
-            type: { type: 'STRING', enum: ['ox', 'mc'] },
+            type: { type: 'STRING', enum: ['ox', 'mc', 'scenario'] },
             question: { type: 'STRING' },
             options: { type: 'ARRAY', items: { type: 'STRING' } },
             answer: { type: 'INTEGER' },
@@ -989,7 +992,10 @@
       '1. 자료에 적힌 내용만 근거로 하고, 자료에 없는 수치·법조문·사실을 만들어내지 마세요.',
       '2. notes: 2~3개 섹션. 각 섹션은 제목과 3~5개 문장. 각 문장에서 핵심 용어 1~2개를 {{이렇게}} 중괄호로 감싸 빈칸 학습이 가능하게 하세요. 한 문장에 3개 이상은 넣지 마세요.',
       '3. cards: 5~8장. front는 한 문장 질문, back은 핵심만 1~2문장으로.',
-      '4. quizzes: 4~6문항. type은 "ox" 또는 "mc". ox는 options를 ["O","X"]로, answer는 0(맞음) 또는 1(틀림). mc는 options 4개, answer는 0~3 인덱스. explanation은 왜 그런지 1~2문장.',
+      '4. quizzes: 4~6문항. 유형을 섞으세요 — "ox" 1~2개, "mc" 1~3개, "scenario" 1~2개.',
+      '   ox는 options를 ["O","X"]로, answer는 0(맞음) 또는 1(틀림).',
+      '   mc와 scenario는 options 4개, answer는 0~3 인덱스. scenario는 "상황: …"으로 시작하는 실제 병원 업무 상황을 제시하고 가장 적절한 대응을 고르게 하세요.',
+      '   explanation은 왜 그런지 1~2문장.',
       '5. 모든 텍스트는 한국어. 환자 이름·연락처 등 개인정보는 넣지 마세요.',
       '6. title: 자료를 대표하는 짧은 주제명. 비어 있으면 자료에서 정하세요.',
       '',
@@ -1023,8 +1029,10 @@
     });
     (Array.isArray(raw.quizzes) ? raw.quizzes : []).slice(0, 10).forEach(function (q) {
       if (!q) return;
-      var isOx = String(q.type || '').toLowerCase() === 'ox' ||
+      var rawType = String(q.type || '').toLowerCase();
+      var isOx = rawType === 'ox' ||
         (Array.isArray(q.options) && q.options.length === 2 && String(q.options[0]).toUpperCase() === 'O');
+      var isSc = !isOx && (rawType.indexOf('scenario') >= 0 || rawType.indexOf('case') >= 0 || rawType.indexOf('시나리오') >= 0 || rawType.indexOf('상황') >= 0);
       var text = String(q.question || q.q || '').trim();
       if (!text) return;
       var opts = Array.isArray(q.options) ? q.options.map(function (o) { return String(o).trim(); }) : [];
@@ -1038,7 +1046,7 @@
         while (opts.length < 4) opts.push('보기 ' + (opts.length + 1));
         ans = clamp(Number(ans) || 0, 0, 3);
       }
-      d.quizzes.push({ type: isOx ? 'ox' : 'mc', q: text.slice(0, 400), options: opts, answer: ans, explain: String(q.explanation || q.explain || '').slice(0, 500) });
+      d.quizzes.push({ type: isOx ? 'ox' : (isSc ? 'scenario' : 'mc'), q: text.slice(0, 400), options: opts, answer: ans, explain: String(q.explanation || q.explain || '').slice(0, 500) });
     });
     if (!d.notes.length && !d.cards.length && !d.quizzes.length) throw new Error('AI가 만든 항목이 없어요. 자료를 조금 더 넣고 다시 시도해 주세요.');
     if (!raw.title && !fallbackTitle) {

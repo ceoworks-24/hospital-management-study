@@ -263,6 +263,7 @@ a{color:var(--indigo-dark)}
 .qtype.ox{background:#FEF3C7; color:#92400E}
 .qtype.mc{background:var(--indigo-soft); color:var(--indigo-dark)}
 .qtype.note{background:var(--teal-soft); color:var(--teal)}
+.qtype.scenario{background:var(--teal-soft); color:var(--teal)}
 .qtype.card{background:#FDF2F8; color:#BE185D}
 .quiz-q{font-size:19px; font-weight:830; letter-spacing:-0.035em; line-height:1.48; margin:0 0 6px}
 .quiz-sub{font-size:12px; color:var(--slate-500); font-weight:600; margin:0 0 16px; line-height:1.5}

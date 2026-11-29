@@ -46,9 +46,9 @@ MOCK_GEN = {
         {'type': 'mc', 'question': '내년 예산에서 가정한 손익분기점은?',
          'options': ['월 8.2억 원', '월 9.2억 원', '월 10.4억 원', '월 7.5억 원'], 'answer': 1,
          'explanation': '인건비·장비 투자를 반영해 월 매출 9.2억 원으로 계산했습니다.'},
-        {'type': 'mc', 'question': '삭감률 목표로 제시된 값은?',
-         'options': ['1.0%', '1.5%', '2.1%', '3.0%'], 'answer': 1,
-         'explanation': '목표 1.5% 대비 실제 2.1%로 초과했습니다.'},
+        {'type': 'scenario', 'question': '상황: 재활치료 삭감률이 4%로 급증했다. 가장 먼저 할 일은?',
+         'options': ['삭감분을 다음 달 청구에 더한다', '삭감 사유 코드를 분석한다', '재활치료를 비급여로 전환한다', '청구를 미룬다'], 'answer': 1,
+         'explanation': '삭감 사유 코드 분석으로 기록·급여기준 미비를 찾는 것이 우선입니다.'},
         {'type': 'ox', 'question': '11월 외래 건수는 전월 대비 증가했다.', 'options': ['O', 'X'], 'answer': 0,
          'explanation': '외래 건수는 3% 증가했습니다.'}
     ]
@@ -190,6 +190,7 @@ def main():
         pg.click('.seg button[data-seg="quiz"]')
         pg.wait_for_timeout(200)
         check('퀴즈 목록', pg.locator('.quiz-row').count() > 0, pg.locator('.quiz-row').count())
+        check('시나리오 퀴즈 포함', '시나리오' in pg.inner_text('.screen'), pg.locator('.qtype.scenario').count())
         pg.click('[data-act="start-deck-quiz"]')
         pg.wait_for_timeout(300)
         check('주제 퀴즈 모드 시작', '퀴즈' in pg.inner_text('.appbar'))
@@ -236,6 +237,7 @@ def main():
         summary = pg.inner_text('.sum')
         check('미리보기 생성', pg.locator('.preview').count() == 1)
         check('미리보기 요약(노트/카드/퀴즈)', '2' in summary and '5' in summary and '4' in summary, summary.replace('\n', ' '))
+        check('미리보기에 시나리오 유형', pg.locator('.qtype.scenario').count() >= 1)
         pg.fill('#prevTitle', MOCK_TITLE)
         pg.fill('[data-p="cards.0.front"]', MOCK_TITLE + ' 카드 수정')
         pg.click('[data-act="save-preview"]')
