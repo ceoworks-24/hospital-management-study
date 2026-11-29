@@ -1,7 +1,16 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
-   단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다. */
+   단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
+
+   v1.2.0
+   - 내가 추가한 자료만으로 공부 (기본 샘플 주제 제거, 빈 상태에서 첫 메모로 유도)
+   - 메모를 기존 카테고리에 지식 노트로 누적 정리 (맞는 카테고리가 없으면 새로 생성)
+   - 축적된 내 노트로 매번 다른 각도·다른 유형(OX·4지선다·빈칸·시나리오)의 문제를 새로 출제
+   - 엄격한 근거 제한: 원문에 없는 내용 금지 + 모든 카드/퀴즈에 sourceQuote(내 메모 근거) 표시 */
 (function () {
   'use strict';
+
+  var APP_VERSION = '1.2.0';
+  var SCHEMA_VERSION = 2;
 
   /* ============================================================
      유틸
@@ -20,6 +29,7 @@
   function pad(n) { return n < 10 ? '0' + n : '' + n; }
   function ymd(d) { return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); }
   function today() { return ymd(new Date()); }
+  function nowIso() { return new Date().toISOString(); }
   function addDays(iso, n) {
     var p = iso.split('-').map(Number);
     var d = new Date(p[0], p[1] - 1, p[2]);
@@ -34,10 +44,6 @@
   function weekdayLabel(d) {
     return ['일', '월', '화', '수', '목', '금', '토'][d.getDay()] + '요일';
   }
-  function diffDays(a, b) {
-    var pa = a.split('-').map(Number), pb = b.split('-').map(Number);
-    return Math.round((new Date(pa[0], pa[1] - 1, pa[2]) - new Date(pb[0], pb[1] - 1, pb[2])) / 86400000);
-  }
   function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
   function shuffle(arr) {
     var a = arr.slice();
@@ -50,9 +56,6 @@
   function splitLines(text) {
     return String(text || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
   }
-  function debounce(fn, ms) {
-    var t; return function () { var a = arguments, self = this; clearTimeout(t); t = setTimeout(function () { fn.apply(self, a); }, ms); };
-  }
 
   /* 아이콘 (stroke, currentColor) */
   var ICONS = {
@@ -60,7 +63,7 @@
     library: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v18H6.5A2.5 2.5 0 0 1 4 18.5z"/><path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H19"/>',
     plus: '<path d="M12 5v14M5 12h14"/>',
     chart: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
-    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>',
+    gear: '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 8.9 19.3a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.7 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6h.09A1.7 1.7 0 0 0 10 3.04V3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 15 4.7a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.09a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/>',
     chevron: '<path d="M9 6l6 6-6 6"/>',
     back: '<path d="M15 18l-6-6 6-6"/>',
     sparkles: '<path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6z"/><path d="M18.5 15l.8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8z"/>',
@@ -81,7 +84,8 @@
     target: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4"/>',
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5V17"/><path d="M12 7.4h.01"/>',
     lock: '<rect x="4.5" y="10" width="15" height="10" rx="2.5"/><path d="M8.5 10V7.5a3.5 3.5 0 0 1 7 0V10"/>',
-    eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>'
+    eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
+    pencil: '<path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l4 4"/>'
   };
   function icon(name, size, sw) {
     return '<svg width="' + (size || 20) + '" height="' + (size || 20) + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (sw || 1.9) + '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';
@@ -126,10 +130,20 @@
   var DB_KEY = 'hms.db.v1';
   var SET_KEY = 'hms.settings.v1';
   var API_KEY = 'hms.gemini.key';
+  var DEFAULT_MODEL = 'gemini-2.5-flash';
 
   var db = null;        // { version, decks, srs, log, daily }
-  var settings = { model: 'gemini-2.5-flash' };
+  var settings = { model: DEFAULT_MODEL };
   var apiKey = '';
+
+  function normalizeDeck(deck) {
+    if (!deck) return deck;
+    deck.notes = Array.isArray(deck.notes) ? deck.notes : [];
+    deck.cards = Array.isArray(deck.cards) ? deck.cards : [];
+    deck.quizzes = Array.isArray(deck.quizzes) ? deck.quizzes : [];
+    deck.memos = Array.isArray(deck.memos) ? deck.memos : [];
+    return deck;
+  }
 
   function load() {
     try { db = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); } catch (e) { db = null; }
@@ -137,7 +151,8 @@
     if (!db.srs) db.srs = {};
     if (!Array.isArray(db.log)) db.log = [];
     if (!db.daily) db.daily = {};
-    try { settings = Object.assign({ model: 'gemini-2.5-flash' }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: 'gemini-2.5-flash' }; }
+    migrate();
+    try { settings = Object.assign({ model: DEFAULT_MODEL }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL }; }
     apiKey = localStorage.getItem(API_KEY) || '';
   }
   function persist() {
@@ -146,25 +161,54 @@
   }
   function persistSettings() { localStorage.setItem(SET_KEY, JSON.stringify(settings)); }
 
-  function clone(o) { return JSON.parse(JSON.stringify(o)); }
-
+  /* 첫 실행: 내가 추가한 자료만 공부하도록 빈 상태로 시작합니다. */
   function seed() {
-    var samples = (window.HMS_SAMPLES && window.HMS_SAMPLES.decks) || [];
-    db = { version: 1, decks: clone(samples), srs: {}, log: [], daily: {}, createdAt: new Date().toISOString() };
-    var t = today();
-    // 첫 실행: 각 주제에서 몇 개를 '오늘 복습 대기'로 두어 바로 시작할 수 있게 한다.
-    db.decks.forEach(function (deck, di) {
-      for (var i = 0; i < 2 && i < deck.cards.length; i++) {
-        db.srs['c:' + deck.id + ':' + deck.cards[i].id] = newSrs(t, 0);
-      }
-      if (deck.quizzes[di % deck.quizzes.length]) {
-        var q = deck.quizzes[di % deck.quizzes.length];
-        db.srs['q:' + deck.id + ':' + q.id] = newSrs(t, 0);
-      }
-      if (deck.notes[0]) db.srs['n:' + deck.id + ':' + deck.notes[0].id] = newSrs(t, 0);
-    });
+    db = { version: SCHEMA_VERSION, decks: [], srs: {}, log: [], daily: {}, createdAt: nowIso() };
     persist();
   }
+
+  /* v1 → v2 마이그레이션
+     - 기본 샘플 주제(source:'sample')는 기본 로드에서 제거
+     - 단, 사용자가 샘플 주제에 직접 덧붙인 카드·노트·퀴즈는 남겨서 '내 자료'로 보존
+     - 사용자가 만든 주제(source:'ai'/'manual')는 절대 건드리지 않음 */
+  var LEGACY_SAMPLE_ITEM = /^[a-z]+-[nqc]\d+$/;
+  function migrate() {
+    var changed = false;
+    if (db.version !== SCHEMA_VERSION) changed = true;
+    var next = [];
+    db.decks.forEach(function (deck) {
+      if (!deck || !deck.id) { changed = true; return; }
+      normalizeDeck(deck);
+      if (deck.source === 'sample') {
+        var mine = function (x) { return !LEGACY_SAMPLE_ITEM.test(String((x && x.id) || '')); };
+        var cards = deck.cards.filter(mine);
+        var quizzes = deck.quizzes.filter(mine);
+        var notes = deck.notes.filter(mine);
+        if (cards.length || quizzes.length || notes.length) {
+          next.push({
+            id: deck.id, title: deck.title, source: 'user', color: deck.color,
+            createdAt: deck.createdAt || nowIso(), updatedAt: deck.updatedAt || nowIso(),
+            memos: deck.memos, notes: notes, cards: cards, quizzes: quizzes
+          });
+        }
+        changed = true;
+        return;
+      }
+      if (deck.source !== 'ai' && deck.source !== 'manual' && deck.source !== 'user') deck.source = 'ai';
+      next.push(deck);
+    });
+    db.decks = next;
+
+    // 사라진 주제의 학습 상태 정리
+    var valid = {};
+    allItems().forEach(function (it) { if (db.srs[it.key]) valid[it.key] = db.srs[it.key]; });
+    if (Object.keys(db.srs).length !== Object.keys(valid).length) { db.srs = valid; changed = true; }
+
+    db.version = SCHEMA_VERSION;
+    if (changed) persist();
+  }
+
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function newSrs(due, interval) {
     return { due: due, interval: interval || 0, reps: 0, ok: 0, ng: 0, last: null };
   }
@@ -174,11 +218,21 @@
      ============================================================ */
   function deckById(id) { return db.decks.filter(function (d) { return d.id === id; })[0] || null; }
 
+  function quizKind(q) {
+    if (!q) return 'mc';
+    if (q.type === 'ox') return 'ox';
+    if (q.type === 'scenario') return 'scenario';
+    if (q.type === 'blank') return 'blank';
+    return 'mc';
+  }
+  function isQuizKind(kind) { return kind === 'ox' || kind === 'mc' || kind === 'blank' || kind === 'scenario'; }
+
   function itemsOfDeck(deck) {
     var out = [];
-    deck.cards.forEach(function (c) { out.push({ key: 'c:' + deck.id + ':' + c.id, deckId: deck.id, kind: 'card', refId: c.id }); });
-    deck.quizzes.forEach(function (q) { out.push({ key: 'q:' + deck.id + ':' + q.id, deckId: deck.id, kind: q.type === 'ox' ? 'ox' : (q.type === 'scenario' ? 'scenario' : 'mc'), refId: q.id }); });
-    deck.notes.forEach(function (n) { out.push({ key: 'n:' + deck.id + ':' + n.id, deckId: deck.id, kind: 'note', refId: n.id }); });
+    if (!deck) return out;
+    (deck.cards || []).forEach(function (c) { out.push({ key: 'c:' + deck.id + ':' + c.id, deckId: deck.id, kind: 'card', refId: c.id }); });
+    (deck.quizzes || []).forEach(function (q) { out.push({ key: 'q:' + deck.id + ':' + q.id, deckId: deck.id, kind: quizKind(q), refId: q.id }); });
+    (deck.notes || []).forEach(function (n) { out.push({ key: 'n:' + deck.id + ':' + n.id, deckId: deck.id, kind: 'note', refId: n.id }); });
     return out;
   }
   function allItems() {
@@ -258,23 +312,94 @@
     return itemsOfDeck(deck).filter(function (it) { return isDue(it.key); }).length;
   }
   function activityText(entry) {
-    var label = { card: '플래시카드', ox: 'O/X 퀴즈', mc: '4지선다 퀴즈', scenario: '시나리오 퀴즈', note: '핵심 노트 빈칸' }[entry.kind] || '학습';
+    var label = { card: '플래시카드', ox: 'O/X 퀴즈', mc: '4지선다 퀴즈', blank: '빈칸 퀴즈', scenario: '시나리오 퀴즈', note: '핵심 노트 빈칸' }[entry.kind] || '학습';
     var rate = { again: '다시 보기', hard: '애매함', easy: '완벽함' }[entry.rating] || '';
     var deck = deckById(entry.deckId);
     return '<b>' + esc(deck ? deck.title : '주제') + '</b> · ' + label + ' ' + rate;
   }
 
   /* ============================================================
+     내 지식 (카테고리·메모·노트)
+     ============================================================ */
+  function deckKnowledge(deck) {
+    var parts = [];
+    (deck.memos || []).forEach(function (m) {
+      parts.push('· 메모' + (m.title ? ' 「' + m.title + '」' : '') + '\n' + String(m.text || '').trim());
+    });
+    (deck.notes || []).forEach(function (n) {
+      parts.push('· 정리 노트 「' + n.title + '」\n' + (n.lines || []).join(' '));
+    });
+    (deck.cards || []).forEach(function (c) {
+      parts.push('· 내 카드 Q: ' + c.front + '\n  A: ' + c.back);
+    });
+    return parts.join('\n\n');
+  }
+  function hasKnowledge() {
+    return db.decks.some(function (d) {
+      return (d.memos || []).length > 0 || (d.notes || []).length > 0 || (d.cards || []).length > 0;
+    });
+  }
+  function knowledgeDeckCount() {
+    return db.decks.filter(function (d) { return (d.memos || []).length || (d.notes || []).length; }).length;
+  }
+  function categoryBrief() {
+    if (!db.decks.length) return '(없음 — 이 자료가 첫 카테고리가 됩니다. categoryMode는 "new"로 하세요.)';
+    return db.decks.map(function (d) {
+      var noteTitles = (d.notes || []).slice(0, 4).map(function (n) { return n.title; }).filter(Boolean).join(', ');
+      var recent = (d.memos || []).slice(-2).map(function (m) { return m.title || ''; }).filter(Boolean).join(', ');
+      return '- id: ' + d.id + ' | 이름: ' + d.title +
+        ' | 메모 ' + (d.memos || []).length + '개 · 노트 ' + d.notes.length + '개 · 카드 ' + d.cards.length + '개 · 퀴즈 ' + d.quizzes.length + '개' +
+        (noteTitles ? ' | 노트 주제: ' + noteTitles : '') +
+        (recent ? ' | 최근 메모: ' + recent : '');
+    }).join('\n');
+  }
+  function recentQuestionList(scopeDeckId) {
+    var list = [];
+    var scoped = scopeDeckId && scopeDeckId !== 'all';
+    db.decks.forEach(function (d) {
+      if (scoped && d.id !== scopeDeckId) return;
+      (d.quizzes || []).forEach(function (q) {
+        list.push({ q: q.q, type: quizKind(q), at: q.createdAt || '' });
+      });
+    });
+    list.sort(function (a, b) { return String(b.at).localeCompare(String(a.at)); });
+    if (!list.length) return '(아직 없음)';
+    return list.slice(0, 14).map(function (x) {
+      return '- [' + x.type + '] ' + x.q;
+    }).join('\n');
+  }
+  var MAX_VARIANTS_PER_DECK = 30;
+  function trimVariants(deck) {
+    var variants = (deck.quizzes || []).filter(function (q) { return q.origin === 'variant'; });
+    if (variants.length <= MAX_VARIANTS_PER_DECK) return;
+    var drop = variants.sort(function (a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); })
+      .slice(0, variants.length - MAX_VARIANTS_PER_DECK);
+    var dropIds = {};
+    drop.forEach(function (q) { dropIds[q.id] = true; delete db.srs['q:' + deck.id + ':' + q.id]; });
+    deck.quizzes = deck.quizzes.filter(function (q) { return !dropIds[q.id]; });
+  }
+
+  /* ============================================================
      화면 상태
      ============================================================ */
+  function blankAdd() {
+    return {
+      mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '',
+      draft: null, targetSel: '__auto',
+      directDeck: '', directTitle: '', directFront: '', directBack: ''
+    };
+  }
+
   var ui = {
     view: 'home',
     deckId: null,
     seg: 'notes',
     mask: true,
     revealed: {},
-    add: { mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '', draft: null, directDeck: '', directTitle: '', directFront: '', directBack: '' },
+    add: blankAdd(),
     session: null,
+    gen: null,
+    edit: null,
     installEvt: null
   };
 
@@ -286,7 +411,8 @@
   ];
 
   function navigate(view) {
-    if (ui.session) ui.session = null;
+    ui.session = null;
+    ui.gen = null;
     ui.view = view;
     render();
     screenEl.scrollTop = 0;
@@ -307,16 +433,20 @@
       '</div>' + actions + '</header>';
   }
 
+  function sourceHTML(quote, label) {
+    if (!quote) return '';
+    return '<div class="src"><span class="lbl">' + esc(label || '내 메모 근거') + '</span><span class="q">“' + esc(quote) + '”</span></div>';
+  }
+
   function deckRow(deck, index) {
     var due = dueCountOf(deck);
     var m = deckMastery(deck);
-    var tag = deck.source === 'ai' ? '<span class="tag ai">AI</span>' : deck.source === 'sample' ? '' : '<span class="tag manual">직접</span>';
+    var tag = deck.source === 'ai' ? '<span class="tag ai">AI</span>' : deck.source === 'manual' ? '<span class="tag manual">직접</span>' : '';
     return '<button class="deck" data-act="open-deck" data-deck="' + deck.id + '">' +
       '<div class="mono c' + ((deck.color != null ? deck.color : index) % 5) + '">' + pad(index + 1) + '</div>' +
       '<div class="info">' +
         '<p class="nm">' + esc(deck.title) + tag + '</p>' +
-        '<div class="meta">카드 ' + deck.cards.length + ' · 퀴즈 ' + deck.quizzes.length + ' · 노트 ' + deck.notes.length +
-          ' <span style="color:var(--slate-300)">|</span> 숙련 ' + m.pct + '%</div>' +
+        '<div class="meta">메모 ' + (deck.memos || []).length + ' · 노트 ' + deck.notes.length + ' · 카드 ' + deck.cards.length + ' · 퀴즈 ' + deck.quizzes.length + '</div>' +
         '<span class="bar"><i style="width:' + m.pct + '%"></i></span>' +
       '</div>' +
       '<span class="due-pill' + (due ? '' : ' zero') + '">' + (due ? '오늘 ' + due : '대기 없음') + '</span>' +
@@ -324,7 +454,20 @@
     '</button>';
   }
 
+  function heroEmpty() {
+    return '<section class="hero fade-in">' +
+      '<div class="hero-top"><div style="flex:1;min-width:0">' +
+        '<div class="kicker">내 자료로만 공부</div>' +
+        '<p class="big">첫 메모를 넣어 주세요</p>' +
+        '<p class="desc">업무 메모·회의록을 붙여넣으면 AI가 내 자료에 적힌 내용만으로 노트와 문제를 만듭니다.</p>' +
+      '</div></div>' +
+      '<button class="hero-btn" data-act="nav" data-view="add">' + icon('plus', 18) + '내 첫 업무 메모 추가하기</button>' +
+      '<div class="hero-sub"><span>' + icon('lock', 13) + ' 외부 지식·샘플 없이 내 자료만</span><span>' + icon('sparkles', 13) + ' 매번 새 각도로 출제</span></div>' +
+    '</section>';
+  }
+
   function heroCard() {
+    if (!db.decks.length) return heroEmpty();
     var due = dueItems().length;
     var done = todayStat().done;
     var total = due + done;
@@ -337,7 +480,7 @@
         '<div style="flex:1;min-width:0">' +
           '<div class="kicker">오늘의 교차학습</div>' +
           '<p class="big">' + (due ? due + '개 대기' : '모두 끝냈어요') + '</p>' +
-          '<p class="desc">' + (due ? '플래시카드 · O/X · 4지선다 · 빈칸을 섞어서 한 번에' : '내일 다시 복습할 항목을 준비해 뒀어요') + '</p>' +
+          '<p class="desc">' + (due ? '내 노트에서 만든 문제를 유형 섞어서 한 번에' : '새 각도로 문제를 더 만들어 볼 수 있어요') + '</p>' +
         '</div>' +
         '<div class="ring" aria-label="오늘 복습 진행률 ' + pct + '%">' +
           '<svg viewBox="0 0 74 74"><circle class="rg-bg" cx="37" cy="37" r="30"/>' +
@@ -346,10 +489,14 @@
         '</div>' +
       '</div>' +
       '<button class="hero-btn" data-act="' + (due ? 'start-mixed' : 'start-all') + '">' + icon('play', 18) + (due ? '오늘의 교차학습 시작' : '전체 항목 다시 풀기') + '</button>' +
+      '<div class="hero-tools">' +
+        '<button class="hero-tool" data-act="variant-all">' + icon('sparkles', 14) + '새 각도로 출제</button>' +
+        '<button class="hero-tool" data-act="start-types">' + icon('refresh', 14) + '유형 섞기</button>' +
+      '</div>' +
       '<div class="hero-sub">' +
         '<span>' + icon('flame', 13) + ' ' + st + '일 연속</span>' +
         '<span>' + icon('target', 13) + ' 정답률 ' + acc.pct + '%</span>' +
-        '<span>' + icon('library', 13) + ' ' + db.decks.length + '개 주제</span>' +
+        '<span>' + icon('library', 13) + ' ' + db.decks.length + '개 카테고리</span>' +
       '</div>' +
     '</section>';
   }
@@ -359,26 +506,38 @@
      ============================================================ */
   function renderHome() {
     var now = new Date();
-    var dueDecks = db.decks.map(function (d, i) { return { deck: d, i: i, due: dueCountOf(d) }; })
-      .filter(function (x) { return x.due > 0; })
-      .sort(function (a, b) { return b.due - a.due; });
     var h = appbar({
       eyebrow: (now.getMonth() + 1) + '월 ' + now.getDate() + '일 ' + weekdayLabel(now),
       title: '병원경영스터디',
       actions: '<button class="iconbtn" data-act="nav" data-view="settings" aria-label="설정">' + icon('gear', 19) + '</button>'
     });
     h += heroCard();
+
+    if (!db.decks.length) {
+      h += '<div class="sec-head"><h3>시작하기</h3></div>' +
+        '<div class="empty"><div class="ic">' + icon('note', 20) + '</div><b>아직 내 자료가 없어요</b>' +
+        '<span>업무 메모나 회의록을 그대로 붙여넣어 주세요. 그 안에 적힌 사실과 수치만으로 노트·카드·문제를 만듭니다. 기본 샘플은 넣지 않았어요.</span>' +
+        '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">내 첫 업무 메모 추가하기</button></div>' +
+        '<p class="muted" style="margin-top:12px">AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요. 키 없이도 직접 카드를 만들 수 있어요.</p>';
+      return h;
+    }
+
+    var dueDecks = db.decks.map(function (d, i) { return { deck: d, i: i, due: dueCountOf(d) }; })
+      .filter(function (x) { return x.due > 0; })
+      .sort(function (a, b) { return b.due - a.due; });
+
     h += '<div class="sec-head"><h3>바로 이어서</h3><button class="more" data-act="nav" data-view="library">자료함 전체</button></div>' +
       '<div class="quick">' +
-        '<button class="tile" data-act="start-all-cards"><span class="ic">' + icon('cards', 17) + '</span><span class="t">플래시카드</span><span class="d">전체 주제 카드부터 빠르게</span></button>' +
+        '<button class="tile" data-act="start-all-cards"><span class="ic">' + icon('cards', 17) + '</span><span class="t">플래시카드</span><span class="d">전체 카테고리 카드부터 빠르게</span></button>' +
         '<button class="tile teal" data-act="start-weak"><span class="ic">' + icon('target', 17) + '</span><span class="t">약점 집중</span><span class="d">자주 틀린 항목만 모아서</span></button>' +
       '</div>';
 
-    h += '<div class="sec-head"><h3>복습 대기 주제</h3><span class="muted">' + dueItems().length + '개 항목</span></div>';
+    h += '<div class="sec-head"><h3>복습 대기 카테고리</h3><span class="muted">' + dueItems().length + '개 항목</span></div>';
     if (dueDecks.length) {
       dueDecks.forEach(function (x) { h += deckRow(x.deck, x.i); });
     } else {
-      h += '<div class="empty"><div class="ic">' + icon('check', 20) + '</div><b>오늘 복습은 모두 끝났어요</b><span>새 자료를 추가하면 바로 학습을 시작할 수 있어요.</span></div>';
+      h += '<div class="empty"><div class="ic">' + icon('check', 20) + '</div><b>오늘 복습은 모두 끝났어요</b><span>새 메모를 넣거나, 새 각도로 문제를 더 만들어 보세요.</span>' +
+        '<button class="btn ghost sm" style="margin-top:12px" data-act="variant-all">' + icon('sparkles', 15) + '새 각도로 출제</button></div>';
     }
 
     h += '<div class="sec-head"><h3>최근 활동</h3></div>';
@@ -401,25 +560,37 @@
     var h = appbar({
       eyebrow: '내 학습 자료',
       title: '자료함',
-      sub: db.decks.length + '개 주제 · ' + totalItems + '개 학습 항목',
+      sub: db.decks.length + '개 카테고리 · ' + totalItems + '개 학습 항목',
       actions: '<button class="iconbtn accent" data-act="nav" data-view="add" aria-label="자료 추가">' + icon('plus', 20) + '</button>'
     });
     if (!db.decks.length) {
-      return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 자료가 없어요</b><span>메모나 회의록을 붙여넣어 첫 주제를 만들어 보세요.</span>' +
-        '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">자료 추가하기</button></div>';
+      return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 내 자료가 없어요</b><span>업무 메모나 회의록을 붙여넣어 첫 카테고리를 만들어 보세요.</span>' +
+        '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">내 첫 업무 메모 추가하기</button></div>';
     }
     db.decks.forEach(function (d, i) { h += deckRow(d, i); });
-    h += '<div class="sec-head"><h3>학습 팁</h3></div><p class="muted">주제를 열면 <b>핵심 노트의 키워드를 가리고</b>, 카드와 퀴즈를 따로 골라 학습할 수 있어요. 홈의 교차학습은 서로 다른 유형을 섞어 기억을 더 오래 남깁니다.</p>';
+    h += '<div class="sec-head"><h3>학습 팁</h3></div><p class="muted">메모를 추가하면 AI가 기존 카테고리를 먼저 보고 알맞은 곳에 지식 노트로 쌓습니다. <b>새 각도로 출제</b>를 누르면 축적된 내 노트에서 매번 다른 유형·각도의 문제를 새로 만듭니다.</p>';
     return h;
   }
 
   /* ============================================================
      주제 상세
      ============================================================ */
-  function noteHTML(note, deckId, masked) {
+  function countBlanks(note) {
+    var n = 0;
+    (note.lines || []).forEach(function (l) { var m = String(l).match(/\{\{[^{}]+\}\}/g); n += m ? m.length : 0; });
+    return n;
+  }
+  function memoTitleOf(deck, memoId) {
+    var m = (deck.memos || []).filter(function (x) { return x.id === memoId; })[0];
+    return m ? (m.title || '메모') : '';
+  }
+
+  function noteHTML(note, deckId, masked, editable) {
     var html = '<article class="note' + (masked ? ' mask' : '') + '" data-note="' + esc(note.id) + '">' +
-      '<h4><span class="no">' + icon('note', 11) + '</span>' + esc(note.title) + '</h4><ul>';
-    note.lines.forEach(function (line, li) {
+      '<h4><span class="no">' + icon('note', 11) + '</span>' + esc(note.title) +
+        (editable ? '<button class="ed-link" data-act="edit" data-kind="note" data-deck="' + esc(deckId) + '" data-id="' + esc(note.id) + '" aria-label="노트 수정">수정</button>' : '') +
+      '</h4><ul>';
+    (note.lines || []).forEach(function (line, li) {
       var idx = 0;
       var body = esc(line).replace(/\{\{([^{}]+)\}\}/g, function (m, kw) {
         var bk = note.id + ':' + li + ':' + idx;
@@ -429,14 +600,182 @@
       html += '<li>' + body + '</li>';
     });
     html += '</ul>';
+    html += sourceHTML(note.sourceQuote, '내 메모 근거');
     var blanks = countBlanks(note);
     html += '<div class="note-foot">' + icon('key', 12) + ' 핵심 키워드 ' + blanks + '개 · 탭해서 하나씩 확인</div></article>';
     return html;
   }
-  function countBlanks(note) {
-    var n = 0;
-    note.lines.forEach(function (l) { var m = l.match(/\{\{[^{}]+\}\}/g); n += m ? m.length : 0; });
-    return n;
+
+  function memoHTML(m, deckId) {
+    return '<article class="memo-card">' +
+      '<div class="mh"><b>' + esc(m.title || '메모') + '</b>' +
+        (deckId ? '<button class="ed-link" data-act="edit" data-kind="memo" data-deck="' + esc(deckId) + '" data-id="' + esc(m.id) + '" aria-label="메모 수정">수정</button>' : '') +
+        '<span>' + esc(dateLabel(String(m.addedAt || '').slice(0, 10))) + '</span></div>' +
+      (m.summary ? '<p class="ms">' + esc(m.summary) + '</p>' : '') +
+      '<pre class="mt">' + esc(m.text || '') + '</pre></article>';
+  }
+
+  /* ---------- 축적 자료 열람·수정·삭제 ---------- */
+  function findDeckItem(deck, kind, id) {
+    if (!deck) return null;
+    var arr = kind === 'memo' ? deck.memos : kind === 'note' ? deck.notes : kind === 'card' ? deck.cards : deck.quizzes;
+    return (arr || []).filter(function (x) { return x.id === id; })[0] || null;
+  }
+
+  function openEdit(kind, deckId, id) {
+    var deck = deckById(deckId);
+    if (!deck) return;
+    var item = findDeckItem(deck, kind, id);
+    if (!item) { toast('항목을 찾지 못했어요.', true); return; }
+    ui.edit = { kind: kind, deckId: deckId, id: id };
+    renderEdit();
+  }
+
+  function closeEdit() { ui.edit = null; modalEl.innerHTML = ''; }
+
+  function editField(label, id, value, opts) {
+    opts = opts || {};
+    var mark = opts.mark ? '<span style="color:var(--slate-400);font-weight:600">' + opts.mark + '</span>' : '';
+    return '<div class="field"><label for="' + id + '">' + label + ' ' + mark + '</label>' +
+      '<input class="input" id="' + id + '" value="' + esc(value || '') + '" placeholder="' + esc(opts.placeholder || '') + '"></div>';
+  }
+
+  function renderEdit() {
+    var e = ui.edit;
+    var deck = e ? deckById(e.deckId) : null;
+    var item = deck ? findDeckItem(deck, e.kind, e.id) : null;
+    if (!e || !item) { modalEl.innerHTML = ''; return; }
+    var titleLabel = { memo: '메모 수정', note: '핵심 노트 수정', card: '플래시카드 수정', quiz: '퀴즈 수정' }[e.kind] || '수정';
+    var body = '';
+
+    if (e.kind === 'memo') {
+      body += editField('메모 이름', 'edTitle', item.title, { placeholder: '예: 11월 4주 운영회의' });
+      body += '<div class="field"><label for="edSummary">한 줄 정리</label><textarea class="textarea" id="edSummary" style="min-height:66px;font-size:12px">' + esc(item.summary || '') + '</textarea></div>';
+      body += '<div class="field"><label for="edText">원문 메모</label><textarea class="textarea" id="edText" style="min-height:170px;font-size:12px">' + esc(item.text || '') + '</textarea>' +
+        '<p class="help">원문을 고치면 다음 “새 각도로 출제”부터 수정된 내용으로 문제를 만듭니다.</p></div>';
+    } else if (e.kind === 'note') {
+      body += editField('노트 제목', 'edTitle', item.title);
+      body += '<div class="field"><label for="edLines">노트 내용 <span style="color:var(--slate-400);font-weight:600">(한 줄에 한 문장, {{단어}}는 빈칸)</span></label>' +
+        '<textarea class="textarea" id="edLines" style="min-height:170px;font-size:12px">' + esc((item.lines || []).join('\n')) + '</textarea></div>';
+      body += editField('근거 원문', 'edQuote', item.sourceQuote, { mark: '(선택)', placeholder: '근거가 된 내 메모 문장' });
+    } else if (e.kind === 'card') {
+      body += editField('질문 (앞면)', 'edFront', item.front);
+      body += '<div class="field"><label for="edBack">답 (뒷면)</label><textarea class="textarea" id="edBack" style="min-height:100px;font-size:12px">' + esc(item.back || '') + '</textarea></div>';
+      body += editField('근거 원문', 'edQuote', item.sourceQuote, { mark: '(선택)', placeholder: '근거가 된 내 메모 문장' });
+    } else {
+      var qc = quizKind(item);
+      var ql = qc === 'ox' ? 'O/X' : qc === 'blank' ? '빈칸' : qc === 'scenario' ? '시나리오' : '4지선다';
+      body += '<div class="quiz-head" style="padding:0 0 10px"><span class="qtype ' + qc + '">' + ql + '</span><span class="muted" style="font-size:11px">유형은 새로 출제하면 자동으로 섞입니다</span></div>';
+      body += '<div class="field"><label for="edQ">문제</label><textarea class="textarea" id="edQ" style="min-height:86px;font-size:12.5px">' + esc(item.q || '') + '</textarea></div>';
+      if (qc === 'ox') {
+        body += '<div class="field"><label>정답</label><select class="select" id="edAnswer">' +
+          '<option value="0"' + (item.answer === 0 ? ' selected' : '') + '>O (맞음)</option>' +
+          '<option value="1"' + (item.answer === 1 ? ' selected' : '') + '>X (틀림)</option></select></div>';
+      } else {
+        var opts = (item.options || []).slice();
+        while (opts.length < 2) opts.push('보기 ' + (opts.length + 1));
+        for (var i = 0; i < opts.length && i < 4; i++) {
+          body += '<div class="field" style="margin-bottom:8px"><label for="edOpt' + i + '">보기 ' + (i + 1) + '</label>' +
+            '<div style="display:flex;gap:8px;align-items:center">' +
+              '<input type="radio" name="edAns" id="edAns' + i + '" value="' + i + '"' + (item.answer === i ? ' checked' : '') + ' aria-label="정답 ' + (i + 1) + '번">' +
+              '<input class="input" id="edOpt' + i + '" value="' + esc(opts[i]) + '">' +
+            '</div></div>';
+        }
+      }
+      body += '<div class="field"><label for="edExplain">해설</label><textarea class="textarea" id="edExplain" style="min-height:76px;font-size:12px">' + esc(item.explain || '') + '</textarea></div>';
+      body += editField('근거 원문', 'edQuote', item.sourceQuote, { mark: '(선택)', placeholder: '근거가 된 내 메모 문장' });
+    }
+
+    modalEl.innerHTML = '<div class="backdrop">' +
+      '<div class="dialog" role="dialog" aria-modal="true" aria-label="' + esc(titleLabel) + '" style="max-height:86vh;overflow:auto;position:relative">' +
+        '<button class="iconbtn plain" data-act="edit-cancel" aria-label="닫기" style="position:absolute;top:8px;right:8px;width:30px;height:30px">' + icon('x', 17) + '</button>' +
+        '<h3>' + esc(titleLabel) + '</h3>' +
+        (e.kind === 'memo' || e.kind === 'note' ? '<p style="margin:-2px 0 10px">' + esc(deck.title) + '</p>' : '') +
+        body +
+        '<div class="btn-row"><button class="btn danger" data-act="edit-del" style="flex:0 0 84px">' + icon('trash', 15) + '삭제</button>' +
+        '<button class="btn primary" data-act="edit-save">' + icon('check', 16) + '저장</button></div>' +
+      '</div></div>';
+    var saveBtn = modalEl.querySelector('[data-act="edit-save"]');
+    if (saveBtn) saveBtn.scrollIntoView({ block: 'nearest' });
+  }
+
+  function saveEdit() {
+    var e = ui.edit;
+    if (!e) return;
+    var deck = deckById(e.deckId);
+    var item = findDeckItem(deck, e.kind, e.id);
+    if (!deck || !item) { closeEdit(); return; }
+    function v(id) { var el = document.getElementById(id); return el ? el.value : ''; }
+    if (e.kind === 'memo') {
+      item.title = v('edTitle').trim().slice(0, 60) || '메모';
+      item.summary = v('edSummary').trim().slice(0, 400);
+      item.text = v('edText').trim().slice(0, 40000);
+      item.updatedAt = nowIso();
+    } else if (e.kind === 'note') {
+      var lines = splitLines(v('edLines')).slice(0, 12);
+      if (!lines.length) { toast('노트 내용을 한 줄 이상 입력해 주세요.', true); return; }
+      item.title = v('edTitle').trim().slice(0, 60) || '노트';
+      item.lines = lines;
+      item.sourceQuote = v('edQuote').trim().slice(0, 400);
+      item.updatedAt = nowIso();
+    } else if (e.kind === 'card') {
+      var front = v('edFront').trim(), back = v('edBack').trim();
+      if (!front || !back) { toast('질문과 답을 모두 입력해 주세요.', true); return; }
+      item.front = front.slice(0, 300);
+      item.back = back.slice(0, 600);
+      item.sourceQuote = v('edQuote').trim().slice(0, 400);
+      item.updatedAt = nowIso();
+    } else {
+      var q = v('edQ').trim();
+      if (!q) { toast('문제를 입력해 주세요.', true); return; }
+      item.q = q.slice(0, 400);
+      if (quizKind(item) === 'ox') {
+        item.options = ['O', 'X'];
+        item.answer = Number(v('edAnswer')) === 1 ? 1 : 0;
+      } else {
+        var opts = [], ans = 0;
+        for (var i = 0; i < 4; i++) {
+          var o = v('edOpt' + i).trim();
+          if (o) opts.push(o);
+        }
+        if (opts.length < 2) { toast('보기를 두 개 이상 입력해 주세요.', true); return; }
+        var checked = modalEl.querySelector('input[name="edAns"]:checked');
+        ans = checked ? clamp(Number(checked.value) || 0, 0, opts.length - 1) : 0;
+        item.options = opts;
+        item.answer = ans;
+      }
+      item.explain = v('edExplain').trim().slice(0, 500);
+      item.sourceQuote = v('edQuote').trim().slice(0, 400);
+      item.updatedAt = nowIso();
+    }
+    deck.updatedAt = nowIso();
+    persist();
+    closeEdit();
+    render();
+    toast('수정했어요. 다음 출제부터 반영됩니다.');
+  }
+
+  function deleteEditItem() {
+    var e = ui.edit;
+    if (!e) return;
+    var deck = deckById(e.deckId);
+    if (!deck) { closeEdit(); return; }
+    if (e.kind === 'memo') {
+      deck.memos = deck.memos.filter(function (x) { return x.id !== e.id; });
+    } else if (e.kind === 'note') {
+      deck.notes = deck.notes.filter(function (x) { return x.id !== e.id; });
+      delete db.srs['n:' + deck.id + ':' + e.id];
+    } else if (e.kind === 'card') {
+      deck.cards = deck.cards.filter(function (x) { return x.id !== e.id; });
+      delete db.srs['c:' + deck.id + ':' + e.id];
+    } else {
+      deck.quizzes = deck.quizzes.filter(function (x) { return x.id !== e.id; });
+      delete db.srs['q:' + deck.id + ':' + e.id];
+    }
+    persist();
+    closeEdit();
+    render();
+    toast('삭제했어요.');
   }
 
   function renderDeck() {
@@ -446,53 +785,59 @@
     var due = dueCountOf(deck);
     var mastery = deckMastery(deck);
     var h = appbar({
-      eyebrow: '주제',
+      eyebrow: '카테고리',
       title: deck.title,
       back: true,
       backAct: 'deck-back',
-      actions: '<button class="iconbtn plain" data-act="delete-deck" data-deck="' + deck.id + '" aria-label="주제 삭제">' + icon('trash', 19) + '</button>'
+      actions: '<button class="iconbtn plain" data-act="delete-deck" data-deck="' + deck.id + '" aria-label="카테고리 삭제">' + icon('trash', 19) + '</button>'
     });
     h += '<div class="detail-hero">' +
       '<div class="row1"><div class="nm">' + esc(deck.title) + '</div>' +
-        (deck.source === 'ai' ? '<span class="tag ai">AI 생성</span>' : deck.source === 'sample' ? '<span class="tag sample">샘플</span>' : '<span class="tag manual">직접 입력</span>') +
+        (deck.source === 'ai' ? '<span class="tag ai">AI 정리</span>' : deck.source === 'manual' ? '<span class="tag manual">직접 입력</span>' : '<span class="tag">내 자료</span>') +
       '</div>' +
       '<div class="metrics">' +
+        '<div><div class="v">' + (deck.memos || []).length + '</div><div class="l">축적 메모</div></div>' +
         '<div><div class="v">' + deck.cards.length + '</div><div class="l">카드</div></div>' +
-        '<div><div class="v">' + deck.quizzes.length + '</div><div class="l">퀴즈</div></div>' +
         '<div><div class="v" style="color:var(--indigo)">' + due + '</div><div class="l">오늘 대기</div></div>' +
       '</div>' +
       '<div class="btn-row" style="margin-top:12px">' +
-        '<button class="btn primary" data-act="start-deck-mixed" data-deck="' + deck.id + '"' + (items.length ? '' : ' disabled') + '>' + icon('play', 16) + '이 주제 학습</button>' +
-        '<button class="btn ghost" data-act="start-deck-cards" data-deck="' + deck.id + '"' + (deck.cards.length ? '' : ' disabled') + '>' + icon('cards', 16) + '카드</button>' +
+        '<button class="btn primary" data-act="start-deck-mixed" data-deck="' + deck.id + '"' + (items.length ? '' : ' disabled') + '>' + icon('play', 16) + '학습 시작</button>' +
+        '<button class="btn ghost" data-act="variant-deck" data-deck="' + deck.id + '">' + icon('sparkles', 16) + '새 각도 출제</button>' +
       '</div>' +
-      '<p class="help" style="margin-top:10px">숙련도 ' + mastery.pct + '% · ' + mastery.total + '개 항목 중 ' + mastery.done + '개를 장기 기억으로</p>' +
+      '<p class="help" style="margin-top:10px">노트 ' + deck.notes.length + '개 · 퀴즈 ' + deck.quizzes.length + '개 · 숙련도 ' + mastery.pct + '% (' + mastery.total + '개 항목 중 ' + mastery.done + '개를 장기 기억으로)</p>' +
     '</div>';
 
     h += '<div class="seg" role="tablist">' +
-      ['notes:' + '핵심 노트', 'cards:카드 ' + deck.cards.length, 'quiz:퀴즈 ' + deck.quizzes.length].map(function (s) {
-        var key = s.split(':')[0];
-        return '<button class="' + (ui.seg === key ? 'on' : '') + '" data-act="seg" data-seg="' + key + '">' + esc(s.split(':').slice(1).join(':')) + '</button>';
+      [['notes', '핵심 노트'], ['cards', '카드 ' + deck.cards.length], ['quiz', '퀴즈 ' + deck.quizzes.length], ['memos', '메모 ' + (deck.memos || []).length]].map(function (s) {
+        return '<button class="' + (ui.seg === s[0] ? 'on' : '') + '" data-act="seg" data-seg="' + s[0] + '">' + esc(s[1]) + '</button>';
       }).join('') + '</div>';
 
     if (ui.seg === 'notes') {
       h += '<div class="switch-row"><span class="sl">핵심 키워드 가리기</span>' +
         '<button class="switch" role="switch" aria-checked="' + (ui.mask ? 'true' : 'false') + '" data-act="toggle-mask" aria-label="키워드 가리기"></button></div>';
-      if (!deck.notes.length) h += '<p class="muted">이 주제에는 핵심 노트가 없어요.</p>';
-      deck.notes.forEach(function (n) { h += noteHTML(n, deck.id, ui.mask); });
+      if (!deck.notes.length) h += '<p class="muted">이 카테고리에는 아직 정리된 노트가 없어요. 자료를 추가하면 여기에 쌓입니다.</p>';
+      deck.notes.forEach(function (n) { h += noteHTML(n, deck.id, ui.mask, true); });
       if (deck.notes.length) h += '<button class="btn ghost" data-act="reveal-all-note" style="margin-top:6px">' + icon('eye', 16) + '전체 키워드 보기</button>';
       h += '<div style="height:6px"></div>';
     } else if (ui.seg === 'cards') {
       if (!deck.cards.length) h += '<p class="muted">카드가 없어요.</p>';
       deck.cards.forEach(function (c) {
-        h += '<div class="card-row"><p class="q">' + esc(c.front) + '</p><p class="a"><b>A.</b> ' + esc(c.back) + '</p></div>';
+        h += '<div class="card-row"><button class="ed-link" data-act="edit" data-kind="card" data-deck="' + deck.id + '" data-id="' + esc(c.id) + '" aria-label="카드 수정">수정</button>' +
+          '<p class="q">' + esc(c.front) + '</p><p class="a"><b>A.</b> ' + esc(c.back) + '</p>' + sourceHTML(c.sourceQuote) + '</div>';
       });
       if (deck.cards.length) h += '<button class="btn primary" style="margin-top:12px" data-act="start-deck-cards" data-deck="' + deck.id + '">' + icon('cards', 16) + '플래시카드로 학습</button>';
+    } else if (ui.seg === 'memos') {
+      h += '<p class="help" style="margin:12px 0 10px">이 카테고리에 쌓인 내 원문 메모예요. 새 메모를 넣으면 여기에 계속 쌓입니다.</p>';
+      if (!deck.memos.length) h += '<p class="muted">아직 쌓인 메모가 없어요.</p>';
+      deck.memos.forEach(function (m) { h += memoHTML(m, deck.id); });
+      h += '<button class="btn ghost" style="margin-top:6px" data-act="nav" data-view="add">' + icon('plus', 16) + '메모 추가해서 쌓기</button>';
     } else {
       if (!deck.quizzes.length) h += '<p class="muted">퀴즈가 없어요.</p>';
       deck.quizzes.forEach(function (q) {
-        var qc = q.type === 'ox' ? 'ox' : (q.type === 'scenario' ? 'scenario' : 'mc');
-        var ql = q.type === 'ox' ? 'O/X' : (q.type === 'scenario' ? '시나리오' : '4지선다');
-        h += '<div class="quiz-row"><span class="qtype ' + qc + '">' + ql + '</span><p class="q">' + esc(q.q) + '</p></div>';
+        var qc = quizKind(q);
+        var ql = qc === 'ox' ? 'O/X' : qc === 'blank' ? '빈칸' : qc === 'scenario' ? '시나리오' : '4지선다';
+        h += '<div class="quiz-item"><div class="quiz-row"><span class="qtype ' + qc + '">' + ql + '</span><p class="q">' + esc(q.q) + '</p>' +
+          '<button class="ed-link" data-act="edit" data-kind="quiz" data-deck="' + deck.id + '" data-id="' + esc(q.id) + '" aria-label="퀴즈 수정">수정</button></div>' + sourceHTML(q.sourceQuote) + '</div>';
       });
       if (deck.quizzes.length) h += '<button class="btn primary" style="margin-top:12px" data-act="start-deck-quiz" data-deck="' + deck.id + '">' + icon('quiz', 16) + '퀴즈 풀기</button>';
     }
@@ -503,12 +848,12 @@
      자료 추가
      ============================================================ */
   function renderAdd() {
-    var h = appbar({ eyebrow: '새 학습 자료', title: '자료 추가', sub: '메모·회의록을 노트·카드·퀴즈로' });
+    var h = appbar({ eyebrow: '새 학습 자료', title: '자료 추가', sub: '메모·회의록을 내 카테고리에 쌓기' });
     var a = ui.add;
 
     h += '<div class="method">' +
       '<button class="mcard' + (a.mode === 'ai' ? ' on' : '') + '" data-act="add-mode" data-mode="ai">' +
-        '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 만들기</span><span class="d">Gemini가 자동 생성</span></button>' +
+        '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 정리해서 쌓기</span><span class="d">Gemini가 카테고리에 누적</span></button>' +
       '<button class="mcard' + (a.mode === 'direct' ? ' on' : '') + '" data-act="add-mode" data-mode="direct">' +
         '<span class="ic">' + icon('cards', 17) + '</span><span class="t">직접 만들기</span><span class="d">카드 한 장씩 바로 입력</span></button>' +
     '</div>';
@@ -516,7 +861,7 @@
     if (a.mode === 'direct') return h + renderDirectForm();
 
     if (!apiKey) {
-      h += '<div class="note-box"><span class="ic">' + icon('key', 16) + '</span><div>Gemini API 키가 아직 없어요. <b>설정</b>에서 키를 넣으면 이 화면에서 바로 AI가 노트·카드·퀴즈를 만들어 줍니다. 키가 없어도 아래 샘플 자료로 앱을 먼저 둘러볼 수 있어요.</div></div>' +
+      h += '<div class="note-box"><span class="ic">' + icon('key', 16) + '</span><div>Gemini API 키가 아직 없어요. <b>설정</b>에서 키를 넣으면 메모를 내 카테고리에 정리해 쌓고, 새 각도로 문제를 만들 수 있습니다. 키 없이도 <b>직접 만들기</b>로 카드를 넣을 수 있어요.</div></div>' +
         '<button class="btn ghost sm" style="margin-top:10px" data-act="nav" data-view="settings">' + icon('key', 15) + '설정에서 API 키 등록</button>';
     }
 
@@ -528,37 +873,35 @@
 
   function renderAddForm() {
     var a = ui.add;
-    var memos = (window.HMS_SAMPLES && window.HMS_SAMPLES.memos) || [];
     var h = '';
-    h += '<div class="field" style="margin-top:16px"><label for="addTitle">주제 이름 <span style="color:var(--slate-400);font-weight:600">(비우면 AI가 정해요)</span></label>' +
+    h += '<div class="field" style="margin-top:16px"><label for="addTitle">새 카테고리 이름 <span style="color:var(--slate-400);font-weight:600">(비우면 AI가 정해요)</span></label>' +
       '<input class="input" id="addTitle" data-bind="title" placeholder="예: 12월 운영회의 손익 점검" value="' + esc(a.title) + '"></div>';
     h += '<div class="field"><label for="addText">자료 내용</label>' +
       '<textarea class="textarea" id="addText" data-bind="text" placeholder="회의록, 업무 메모, 교육 자료를 그대로 붙여넣으세요. .txt / .md 파일도 올릴 수 있어요.">' + esc(a.text) + '</textarea>' +
       '<p class="help"><span id="charCount">' + a.text.length + '</span>자 · 최소 30자 이상 권장</p></div>';
     h += '<button class="drop" data-act="pick-file"><span class="ic">' + icon('upload', 16) + '</span><span class="tx"><b>.txt / .md 파일 올리기</b>' + (a.memo ? esc(a.memo) : '텍스트 파일을 읽어 위 칸에 채웁니다') + '</span>' + icon('chevron', 16) + '</button>' +
       '<input type="file" id="fileInput" accept=".txt,.md,text/plain,text/markdown" hidden>';
-    h += '<div class="chips">';
-    memos.forEach(function (m) {
-      h += '<button class="chip' + (a.memo === m.label ? ' on' : '') + '" data-act="fill-memo" data-memo="' + m.id + '">' + icon('file', 12) + esc(m.label) + '</button>';
-    });
-    h += '</div>';
+
+    h += '<div class="note-box" style="margin-top:14px"><span class="ic">' + icon('library', 16) + '</span><div>' +
+      (db.decks.length ? '지금까지 쌓은 카테고리 <b>' + db.decks.length + '개</b>를 AI가 먼저 보고, 알맞은 곳에 지식 노트로 쌓습니다. 맞는 곳이 없으면 새로 만듭니다.' : '첫 자료는 새 카테고리로 시작합니다.') +
+      '<br><b>내가 넣은 자료에 적힌 내용만으로</b> 노트와 문제를 만듭니다.</div></div>';
 
     var can = apiKey && a.text.trim().length >= 30;
     if (a.error) h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
-    h += '<div class="sticky-cta"><button class="btn primary" data-act="extract"' + (can ? '' : ' disabled') + '>' + icon('sparkles', 17) + 'AI로 노트·카드·퀴즈 만들기</button>' +
+    h += '<div class="sticky-cta"><button class="btn primary" data-act="extract"' + (can ? '' : ' disabled') + '>' + icon('sparkles', 17) + 'AI로 정리하고 문제 만들기</button>' +
       '<p class="help" style="text-align:center;margin-top:8px">' + (apiKey ? '모델 ' + esc(settings.model) + ' · 자료는 Google API로 전송됩니다' : 'API 키를 등록하면 이 버튼이 활성화돼요') + '</p></div>';
     return h;
   }
 
   function renderDirectForm() {
     var a = ui.add;
-    var opts = '<option value="">주제 선택</option>' + db.decks.map(function (d) {
+    var opts = '<option value="">카테고리 선택</option>' + db.decks.map(function (d) {
       return '<option value="' + d.id + '"' + (a.directDeck === d.id ? ' selected' : '') + '>' + esc(d.title) + '</option>';
-    }).join('') + '<option value="__new"' + (a.directDeck === '__new' ? ' selected' : '') + '>＋ 새 주제로 만들기</option>';
-    var h = '<div class="field" style="margin-top:16px"><label for="directDeck">저장할 주제</label>' +
+    }).join('') + '<option value="__new"' + (a.directDeck === '__new' ? ' selected' : '') + '>＋ 새 카테고리로 만들기</option>';
+    var h = '<div class="field" style="margin-top:16px"><label for="directDeck">저장할 카테고리</label>' +
       '<select class="select" id="directDeck" data-bind="directDeck">' + opts + '</select></div>';
     if (a.directDeck === '__new') {
-      h += '<div class="field"><label for="directTitle">새 주제 이름</label><input class="input" id="directTitle" data-bind="directTitle" placeholder="예: 병동 운영 효율" value="' + esc(a.directTitle) + '"></div>';
+      h += '<div class="field"><label for="directTitle">새 카테고리 이름</label><input class="input" id="directTitle" data-bind="directTitle" placeholder="예: 병동 운영 효율" value="' + esc(a.directTitle) + '"></div>';
     }
     h += '<div class="field"><label for="directFront">질문 (앞면)</label><input class="input" id="directFront" data-bind="directFront" placeholder="예: 병상 회전율을 높이는 방법은?" value="' + esc(a.directFront) + '"></div>' +
       '<div class="field"><label for="directBack">답 (뒷면)</label><textarea class="textarea" id="directBack" data-bind="directBack" style="min-height:96px" placeholder="예: 퇴원 지연 원인을 줄이고, 검사·수술 일정을 묶어 병상 가동을 앞당긴다.">' + esc(a.directBack) + '</textarea></div>' +
@@ -568,13 +911,13 @@
   }
 
   function renderAddLoading() {
-    var steps = ['자료 읽는 중', '핵심 개념 정리 중', '카드·퀴즈 만드는 중'];
+    var steps = ['자료 읽는 중', '내 카테고리와 맞춰 보는 중', '핵심 노트·문제 만드는 중'];
     var h = '<div class="steps">';
     steps.forEach(function (s, i) {
       var cls = i < ui.add.step ? 'done' : (i === ui.add.step ? 'run' : '');
       h += '<div class="step ' + cls + '"><span class="sd">' + (i < ui.add.step ? '✓' : '') + '</span>' + s + '</div>';
     });
-    h += '</div><p class="help" style="text-align:center;margin-top:12px">Gemini가 자료를 구조화하고 있어요. 보통 5~15초 걸립니다.</p>';
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">Gemini가 내 자료를 구조화하고 있어요. 보통 5~15초 걸립니다.</p>';
     return h;
   }
 
@@ -582,17 +925,47 @@
     return '<div class="prev-group"><div class="gh">' + title + '<span>' + count + '개</span></div>' + body + '</div>';
   }
 
+  function resolveTargetDeck() {
+    var a = ui.add, d = a.draft;
+    if (!d) return null;
+    if (a.targetSel && a.targetSel !== '__auto' && a.targetSel !== '__new') return deckById(a.targetSel);
+    if (a.targetSel === '__new') return null;
+    if (d.categoryMode === 'existing' && d.categoryId) return deckById(d.categoryId);
+    return null;
+  }
+
   function renderPreview() {
     var d = ui.add.draft;
     if (!d) return '';
+    var a = ui.add;
+    var rec = (d.categoryMode === 'existing' && d.categoryId) ? deckById(d.categoryId) : null;
+    var target = resolveTargetDeck();
+    var willCreate = !target;
     var h = '<div class="preview">';
-    h += '<div class="field"><label for="prevTitle">주제 이름</label><input class="input" id="prevTitle" data-p="title" value="' + esc(d.title) + '"></div>';
+
+    h += '<div class="field"><label for="targetSel">어디에 쌓을까요</label>' +
+      '<select class="select" id="targetSel" data-bind="targetSel">' +
+        '<option value="__auto"' + (a.targetSel === '__auto' || !a.targetSel ? ' selected' : '') + '>AI 추천 · ' + esc(rec ? '「' + rec.title + '」에 쌓기' : '새 카테고리로 만들기') + '</option>' +
+        db.decks.map(function (dk) {
+          return '<option value="' + dk.id + '"' + (a.targetSel === dk.id ? ' selected' : '') + '>' + esc(dk.title) + '</option>';
+        }).join('') +
+        '<option value="__new"' + (a.targetSel === '__new' ? ' selected' : '') + '>＋ 새 카테고리로 만들기</option>' +
+      '</select></div>';
+
+    if (willCreate) {
+      h += '<div class="field"><label for="prevTitle">새 카테고리 이름</label><input class="input" id="prevTitle" data-p="title" value="' + esc(d.title) + '"></div>';
+    } else {
+      h += '<p class="help" style="margin:-4px 0 12px">「' + esc(target.title) + '」에 메모 ' + ((target.memos || []).length + 1) + '번째로 쌓입니다. 기존 학습 진도는 그대로예요.</p>';
+    }
+    h += '<div class="field"><label for="prevMemoTitle">이 메모의 이름</label><input class="input" id="prevMemoTitle" data-p="memoTitle" value="' + esc(d.memoTitle || '') + '"></div>';
+    h += '<div class="field"><label for="prevSummary">한 줄 정리</label><textarea class="textarea" id="prevSummary" data-p="summary" style="min-height:70px;font-size:12px">' + esc(d.summary || '') + '</textarea></div>';
+
     h += '<div class="sum">' +
       '<div><div class="v">' + d.notes.length + '</div><div class="l">핵심 노트</div></div>' +
       '<div><div class="v">' + d.cards.length + '</div><div class="l">플래시카드</div></div>' +
       '<div><div class="v">' + d.quizzes.length + '</div><div class="l">퀴즈</div></div>' +
     '</div>';
-    h += '<p class="help" style="margin-bottom:12px">미리보기에서 바로 고칠 수 있어요. 노트는 <b>{{단어}}</b>로 감싸면 빈칸이 됩니다.</p>';
+    h += '<p class="help" style="margin-bottom:12px">미리보기에서 바로 고칠 수 있어요. 노트는 <b>{{단어}}</b>로 감싸면 빈칸이 됩니다. “내 메모 근거”는 원문에서 그대로 가져온 문장이에요.</p>';
 
     var notesBody = '';
     d.notes.forEach(function (n, i) {
@@ -601,7 +974,8 @@
           '<input class="input" style="padding:7px 9px;font-size:12px;font-weight:700" data-p="notes.' + i + '.title" value="' + esc(n.title) + '" aria-label="노트 제목">' +
           '<button class="iconbtn plain" data-act="prev-del" data-group="notes" data-idx="' + i + '" aria-label="노트 삭제">' + icon('x', 15) + '</button>' +
         '</div>' +
-        '<textarea class="textarea" style="min-height:74px;font-size:12px" data-p="notes.' + i + '.lines" aria-label="노트 내용">' + esc(n.lines.join('\n')) + '</textarea>' +
+        '<textarea class="textarea" style="min-height:74px;font-size:12px" data-p="notes.' + i + '.lines" aria-label="노트 내용">' + esc((n.lines || []).join('\n')) + '</textarea>' +
+        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="notes.' + i + '.sourceQuote" value="' + esc(n.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="노트 근거">' +
       '</div>';
     });
     h += previewGroup('핵심 노트', d.notes.length, notesBody || '<div class="prev-item"><span>노트 없음</span></div>');
@@ -614,17 +988,20 @@
           '<button class="iconbtn plain" data-act="prev-del" data-group="cards" data-idx="' + i + '" aria-label="카드 삭제">' + icon('x', 15) + '</button>' +
         '</div>' +
         '<input class="input" style="padding:7px 9px;font-size:12px;color:var(--slate-600)" data-p="cards.' + i + '.back" value="' + esc(c.back) + '" placeholder="답" aria-label="카드 답">' +
+        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="cards.' + i + '.sourceQuote" value="' + esc(c.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="카드 근거">' +
       '</div>';
     });
     h += previewGroup('플래시카드', d.cards.length, cardsBody || '<div class="prev-item"><span>카드 없음</span></div>');
 
     var quizBody = '';
     d.quizzes.forEach(function (q, i) {
-      var isOx = q.type === 'ox';
-      var isSc = q.type === 'scenario';
+      var qc = quizKind(q);
+      var isOx = qc === 'ox';
+      var cls = isOx ? 'ox' : (qc === 'scenario' ? 'scenario' : 'mc');
+      var lab = isOx ? 'O/X' : (qc === 'scenario' ? '시나리오' : '4지선다');
       quizBody += '<div class="prev-item" style="display:block">' +
         '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
-          '<span class="qtype ' + (isOx ? 'ox' : (isSc ? 'scenario' : 'mc')) + '">' + (isOx ? 'O/X' : (isSc ? '시나리오' : '4지선다')) + '</span>' +
+          '<span class="qtype ' + cls + '">' + lab + '</span>' +
           '<button class="iconbtn plain" style="margin-left:auto" data-act="prev-del" data-group="quizzes" data-idx="' + i + '" aria-label="퀴즈 삭제">' + icon('x', 15) + '</button>' +
         '</div>' +
         '<input class="input" style="padding:7px 9px;font-size:12px;margin-bottom:6px" data-p="quizzes.' + i + '.q" value="' + esc(q.q) + '" aria-label="퀴즈 문제">';
@@ -633,21 +1010,44 @@
           '<select class="select" style="width:auto;padding:5px 26px 5px 8px;font-size:11.5px;display:inline-block" data-p="quizzes.' + i + '.answer" aria-label="O/X 정답">' +
           '<option value="0"' + (q.answer === 0 ? ' selected' : '') + '>O</option><option value="1"' + (q.answer === 1 ? ' selected' : '') + '>X</option></select></div>';
       } else {
-        q.options.forEach(function (o, oi) {
+        (q.options || []).forEach(function (o, oi) {
           quizBody += '<div style="display:flex;gap:6px;align-items:center;margin-bottom:5px">' +
             '<input type="radio" name="ans-' + i + '" data-act="set-answer" data-qi="' + i + '" data-oi="' + oi + '"' + (q.answer === oi ? ' checked' : '') + ' aria-label="정답 ' + (oi + 1) + '번">' +
             '<input class="input" style="padding:6px 9px;font-size:11.5px" data-p="quizzes.' + i + '.options.' + oi + '" value="' + esc(o) + '" aria-label="보기 ' + (oi + 1) + '">' +
           '</div>';
         });
       }
-      quizBody += '<input class="input" style="padding:7px 9px;font-size:11.5px;margin-top:4px;color:var(--slate-500)" data-p="quizzes.' + i + '.explain" value="' + esc(q.explain) + '" placeholder="해설" aria-label="해설">' +
+      quizBody += '<input class="input" style="padding:7px 9px;font-size:11.5px;margin-top:4px;color:var(--slate-500)" data-p="quizzes.' + i + '.explain" value="' + esc(q.explain || '') + '" placeholder="해설" aria-label="해설">' +
+        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="quizzes.' + i + '.sourceQuote" value="' + esc(q.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="퀴즈 근거">' +
       '</div>';
     });
     h += previewGroup('퀴즈', d.quizzes.length, quizBody || '<div class="prev-item"><span>퀴즈 없음</span></div>');
 
     h += '<div class="btn-row"><button class="btn ghost" data-act="restart-gen">' + icon('refresh', 16) + '다시 만들기</button>' +
-      '<button class="btn primary" data-act="save-preview">' + icon('check', 16) + '내 자료함에 저장</button></div>' +
-      '<p class="help" style="text-align:center;margin-top:8px">저장하면 이 항목들이 오늘 복습 대기로 들어가요.</p></div>';
+      '<button class="btn primary" data-act="save-preview">' + icon('check', 16) + (willCreate ? '새 카테고리로 저장' : '이 카테고리에 쌓기') + '</button></div>' +
+      '<p class="help" style="text-align:center;margin-top:8px">저장하면 새 항목이 오늘 복습 대기로 들어가요.</p></div>';
+    return h;
+  }
+
+  /* ============================================================
+     새 각도로 출제 (변형 출제)
+     ============================================================ */
+  function renderGen() {
+    var g = ui.gen || { scope: 'all', step: 0, stage: 'loading', error: '' };
+    var h = appbar({ eyebrow: 'AI 출제', title: '새 각도로 출제', back: true, backAct: 'gen-cancel' });
+    if (g.stage === 'error') {
+      h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(g.error || '출제에 실패했어요.') + '</div></div>' +
+        '<div class="btn-row"><button class="btn ghost" data-act="gen-cancel">닫기</button>' +
+        '<button class="btn primary" data-act="gen-retry">' + icon('refresh', 16) + '다시 시도</button></div>';
+      return h;
+    }
+    var steps = ['내 지식 노트 읽는 중', '이미 낸 문제와 겹치지 않게 각도 고르는 중', '새 문제 만드는 중'];
+    h += '<div class="steps">';
+    steps.forEach(function (s, i) {
+      var cls = i < g.step ? 'done' : (i === g.step ? 'run' : '');
+      h += '<div class="step ' + cls + '"><span class="sd">' + (i < g.step ? '✓' : '') + '</span>' + s + '</div>';
+    });
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">내가 넣은 메모·노트 안에서만 출제합니다. 보통 5~15초 걸립니다.</p>';
     return h;
   }
 
@@ -665,7 +1065,6 @@
       '<div><div class="v">' + sk + '<small>일</small></div><div class="l">연속 학습</div></div>' +
     '</div>';
 
-    // 최근 7일 막대
     var days = [];
     for (var i = 6; i >= 0; i--) {
       var d = addDays(today(), -i);
@@ -681,7 +1080,8 @@
     });
     h += '</div>';
 
-    h += '<div class="sec-head"><h3>주제별 숙련도</h3><span class="muted">7일 이상 간격으로 기억 중</span></div>';
+    h += '<div class="sec-head"><h3>카테고리별 숙련도</h3><span class="muted">7일 이상 간격으로 기억 중</span></div>';
+    if (!db.decks.length) h += '<p class="muted">아직 카테고리가 없어요. 내 첫 업무 메모를 추가해 주세요.</p>';
     db.decks.forEach(function (d) {
       var m = deckMastery(d);
       h += '<div class="deck" style="cursor:default"><div class="info"><p class="nm">' + esc(d.title) + '</p>' +
@@ -715,7 +1115,7 @@
     var masked = apiKey ? '••••••••' + apiKey.slice(-4) : '';
     h += '<div class="sec-head" style="margin-top:4px"><h3>AI 연결 (Gemini)</h3></div>';
     h += '<div class="set-group">' +
-      '<div class="set-row"><div class="tx"><b>모델</b><span>자료를 노트·카드·퀴즈로 바꿀 때 쓰는 모델</span></div></div>' +
+      '<div class="set-row"><div class="tx"><b>모델</b><span>메모를 정리하고 문제를 만들 때 쓰는 모델</span></div></div>' +
       '<div class="pad" style="padding-top:0"><select class="select" data-bind="model" aria-label="Gemini 모델">' +
         ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'].map(function (m) {
           return '<option value="' + m + '"' + (settings.model === m ? ' selected' : '') + '>' + m + (m === 'gemini-2.5-flash' ? ' (권장)' : '') + '</option>';
@@ -734,43 +1134,51 @@
       '</div>' +
     '</div>';
 
+    h += '<div class="sec-head"><h3>출제 범위</h3></div><div class="set-group">' +
+      '<div class="set-row"><div class="tx"><b>내 자료만 사용</b><span>내가 추가한 메모·노트에 적힌 사실·수치만으로 문제를 만듭니다. 외부 지식·샘플은 쓰지 않아요.</span></div><span class="val">' + icon('lock', 18) + '</span></div>' +
+      '<div class="set-row"><div class="tx"><b>내 메모 근거 표시</b><span>모든 카드·퀴즈에 근거가 된 내 메모 원문을 함께 저장합니다.</span></div><span class="val">' + icon('note', 18) + '</span></div>' +
+    '</div>';
+
     h += '<div class="sec-head"><h3>학습 데이터</h3></div><div class="set-group">' +
-      '<button class="set-row" data-act="export-data" style="cursor:pointer"><div class="tx"><b>JSON으로 내보내기</b><span>주제·학습 진도·통계를 파일로 백업</span></div><span class="val">' + icon('download', 18) + '</span></button>' +
+      '<button class="set-row" data-act="export-data" style="cursor:pointer"><div class="tx"><b>JSON으로 내보내기</b><span>카테고리·메모·학습 진도·통계를 파일로 백업</span></div><span class="val">' + icon('download', 18) + '</span></button>' +
       '<button class="set-row" data-act="import-data" style="cursor:pointer"><div class="tx"><b>JSON 가져오기</b><span>백업 파일로 복원 (현재 데이터 대체)</span></div><span class="val">' + icon('upload', 18) + '</span></button>' +
-      '<button class="set-row" data-act="reset-data" style="cursor:pointer"><div class="tx"><b style="color:var(--red)">전체 초기화</b><span>모든 주제와 기록을 지우고 샘플로 되돌림</span></div><span class="val">' + icon('trash', 18) + '</span></button>' +
+      '<button class="set-row" data-act="reset-data" style="cursor:pointer"><div class="tx"><b style="color:var(--red)">전체 초기화</b><span>모든 카테고리·메모·기록을 지우고 빈 상태로</span></div><span class="val">' + icon('trash', 18) + '</span></button>' +
     '</div>';
 
     h += '<div class="sec-head"><h3>앱</h3></div><div class="set-group">' +
       '<div class="set-row"><div class="tx"><b>홈 화면에 추가</b><span>브라우저 메뉴의 "홈 화면에 추가"로 앱처럼 설치</span></div>' +
         '<button class="btn ghost sm" data-act="install">설치</button></div>' +
-      '<div class="set-row"><div class="tx"><b>버전</b><span>병원경영스터디 PWA · 오프라인 지원</span></div><span class="val">1.0.0</span></div>' +
-      '<div class="set-row"><div class="tx"><b>데이터 위치</b><span>모든 학습 기록은 이 기기 브라우저에만 저장</span></div><span class="val">' + icon('lock', 18) + '</span></div>' +
+      '<div class="set-row"><div class="tx"><b>버전</b><span>병원경영스터디 PWA · 오프라인 지원</span></div><span class="val">' + APP_VERSION + '</span></div>' +
+      '<div class="set-row"><div class="tx"><b>데이터 위치</b><span>모든 메모와 학습 기록은 이 기기 브라우저에만 저장</span></div><span class="val">' + icon('lock', 18) + '</span></div>' +
     '</div>';
-    h += '<p class="muted" style="margin-top:14px;text-align:center">AI가 만든 내용은 꼭 원문과 대조해 확인하세요.<br>의료법·수가 관련 내용은 최신 기준을 별도로 확인하는 것이 좋습니다.</p>';
+    h += '<p class="muted" style="margin-top:14px;text-align:center">AI가 만든 문제도 내 메모 원문과 대조해 확인하세요.<br>의료법·수가 관련 내용은 최신 기준을 별도로 확인하는 것이 좋습니다.</p>';
     return h;
   }
 
   /* ============================================================
      학습 세션
      ============================================================ */
-  var TYPE_LABEL = { card: '플래시카드', ox: 'O/X', mc: '4지선다', scenario: '시나리오', note: '빈칸 채우기' };
+  var TYPE_LABEL = { card: '플래시카드', ox: 'O/X', mc: '4지선다', blank: '빈칸 문제', scenario: '시나리오', note: '빈칸 채우기' };
 
   function startSession(opts) {
+    opts = opts || {};
     var pool;
-    if (opts.mode === 'mixed') pool = dueItems();
-    else if (opts.mode === 'all') pool = allItems();
+    if (opts.items && opts.items.length) {
+      pool = opts.items.filter(function (it) { return !!itemOf(it.key); });
+    } else if (opts.mode === 'mixed') pool = dueItems();
+    else if (opts.mode === 'all' || opts.mode === 'types') pool = allItems();
     else if (opts.mode === 'weak') {
       pool = allItems().filter(function (it) { return (db.srs[it.key] || {}).ng > 0; });
     } else if (opts.mode === 'cards' && !opts.deckId) {
       pool = allItems().filter(function (it) { return it.kind === 'card'; });
     } else if (opts.mode === 'quiz' && !opts.deckId) {
-      pool = allItems().filter(function (it) { return it.kind === 'ox' || it.kind === 'mc' || it.kind === 'scenario'; });
+      pool = allItems().filter(function (it) { return isQuizKind(it.kind); });
     } else if (opts.deckId) {
       var deck = deckById(opts.deckId);
       if (!deck) return;
       pool = itemsOfDeck(deck).filter(function (it) {
         if (opts.mode === 'cards') return it.kind === 'card';
-        if (opts.mode === 'quiz') return it.kind === 'ox' || it.kind === 'mc' || it.kind === 'scenario';
+        if (opts.mode === 'quiz') return isQuizKind(it.kind);
         return true;
       });
     }
@@ -781,23 +1189,31 @@
     }
     // 유형을 섞어서(교차학습) 배치하고, 한 세션은 최대 12개
     pool = shuffle(pool);
-    var byKind = { card: [], ox: [], mc: [], scenario: [], note: [] };
+    var byKind = { card: [], ox: [], blank: [], mc: [], scenario: [], note: [] };
     pool.forEach(function (it) { if (byKind[it.kind]) byKind[it.kind].push(it); });
-    var queue = [], kinds = ['card', 'ox', 'scenario', 'mc', 'note'].filter(function (k) { return byKind[k].length; });
+    var queue = [];
+    var kinds = ['card', 'ox', 'blank', 'mc', 'scenario', 'note'].filter(function (k) { return byKind[k].length; });
     var idxMap = {};
     kinds.forEach(function (k) { idxMap[k] = 0; });
+    var limit = Math.min(12, pool.length);
     var guard = 0;
-    while (queue.length < Math.min(12, pool.length) && guard < 500) {
+    while (queue.length < limit && guard < 500) {
       guard += 1;
       for (var i = 0; i < kinds.length; i++) {
         var k = kinds[i];
-        if (idxMap[k] < byKind[k].length && queue.length < 12) {
+        if (idxMap[k] < byKind[k].length && queue.length < limit) {
           queue.push(byKind[k][idxMap[k]++]);
         }
       }
       kinds = kinds.filter(function (k) { return idxMap[k] < byKind[k].length; });
       if (!kinds.length) break;
     }
+    var title = opts.title ||
+      (opts.mode === 'mixed' ? '오늘의 교차학습' :
+       opts.mode === 'types' ? '유형 섞기' :
+       opts.mode === 'weak' ? '약점 집중' :
+       opts.mode === 'cards' ? '플래시카드' :
+       opts.mode === 'quiz' ? '퀴즈' : '카테고리 학습');
     ui.session = {
       queue: queue,
       idx: 0,
@@ -806,9 +1222,11 @@
       chosen: null,
       mode: opts.mode,
       deckId: opts.deckId || null,
-      title: opts.mode === 'mixed' ? '오늘의 교차학습' : opts.mode === 'weak' ? '약점 집중' : opts.mode === 'cards' ? '플래시카드' : opts.mode === 'quiz' ? '퀴즈' : '주제 학습',
+      scope: opts.scope || (opts.deckId || 'all'),
+      title: title,
       done: false
     };
+    ui.gen = null;
     ui.view = 'study';
     render();
     screenEl.scrollTop = 0;
@@ -861,7 +1279,7 @@
       '</div>' +
       '<div class="face back">' +
         '<div class="tagline"><span>정답</span><span class="pill">' + (srs.reps ? '복습 ' + srs.reps + '회' : '첫 학습') + '</span></div>' +
-        '<div class="back-mid"><p class="q-mini">' + esc(c.front) + '</p><p class="a-text">' + esc(c.back) + '</p></div>' +
+        '<div class="back-mid"><p class="q-mini">' + esc(c.front) + '</p><p class="a-text">' + esc(c.back) + '</p>' + sourceHTML(c.sourceQuote) + '</div>' +
         '<div class="hint">기억 정도를 선택하세요</div>' +
       '</div>' +
     '</div></div>';
@@ -877,7 +1295,7 @@
   function renderNoteItem(cur, s) {
     var n = cur.note;
     var h = '<p class="quiz-sub" style="margin-top:-4px">빈칸을 눌러 확인한 뒤 기억 정도를 골라요.</p>';
-    h += noteHTML(n, cur.deck.id, true);
+    h += noteHTML(n, cur.deck.id, true, false);
     h += '<button class="btn ghost sm" data-act="reveal-all" style="width:100%;margin-bottom:12px">' + icon('eye', 16) + '전체 키워드 보기</button>';
     h += '<div class="rate">' +
       '<button class="again" data-act="rate" data-rating="again">다시 보기<span class="k">1일 뒤</span></button>' +
@@ -891,11 +1309,15 @@
   function renderQuizItem(cur, s) {
     var q = cur.quiz;
     var answered = s.chosen != null;
-    var isOx = q.type === 'ox';
+    var qc = quizKind(q);
+    var isOx = qc === 'ox';
+    var sub = isOx ? '맞으면 O, 틀리면 X를 고르세요.' :
+      qc === 'blank' ? '빈칸에 들어갈 말로 가장 알맞은 것을 고르세요.' :
+      qc === 'scenario' ? '실무 상황에서 가장 알맞은 대응을 고르세요.' : '가장 알맞은 보기를 하나 고르세요.';
     var h = '<p class="quiz-q">' + esc(q.q) + '</p>' +
-      '<p class="quiz-sub">' + (isOx ? '맞으면 O, 틀리면 X를 고르세요.' : (q.type === 'scenario' ? '실무 상황에서 가장 알맞은 대응을 고르세요.' : '가장 알맞은 보기를 하나 고르세요.')) + '</p>' +
+      '<p class="quiz-sub">' + sub + '</p>' +
       '<div class="opts">';
-    q.options.forEach(function (o, i) {
+    (q.options || []).forEach(function (o, i) {
       var cls = 'opt' + (isOx ? ' oxtype' : '');
       if (answered) {
         if (i === q.answer) cls += ' correct';
@@ -910,7 +1332,7 @@
     if (answered) {
       var ok = s.chosen === q.answer;
       h += '<div class="explain"><div class="hd ' + (ok ? 'ok' : 'no') + '">' + icon(ok ? 'check' : 'x', 14) + (ok ? '정답이에요' : '오답 · 정답은 ' + (isOx ? q.options[q.answer] : (q.answer + 1) + '번 ' + q.options[q.answer])) + '</div>' +
-        '<p>' + esc(q.explain || '해설이 없어요.') + '</p></div>';
+        '<p>' + esc(q.explain || '해설이 없어요.') + '</p>' + sourceHTML(q.sourceQuote) + '</div>';
       h += '<div class="sticky-cta"><button class="btn primary" data-act="next-item">' + (s.idx + 1 >= s.queue.length ? '결과 보기' : '다음 문항') + icon('chevron', 17) + '</button></div>';
     }
     return h;
@@ -942,6 +1364,9 @@
       h += '<div class="set-row"><div class="tx"><b>' + TYPE_LABEL[k] + '</b><span>' + counts[k] + '개 중 ' + (byType[k] || 0) + '개 정답</span></div><span class="val">' + Math.round((byType[k] || 0) / counts[k] * 100) + '%</span></div>';
     });
     h += '</div>';
+    if (apiKey && hasKnowledge()) {
+      h += '<button class="btn ghost" style="margin-bottom:9px" data-act="summary-variant" data-scope="' + esc(s.scope || 'all') + '">' + icon('sparkles', 16) + '새 각도로 더 풀기</button>';
+    }
     h += '<div class="btn-row"><button class="btn ghost" data-act="nav-home">홈으로</button>' +
       '<button class="btn primary" data-act="summary-more">' + (remaining ? '남은 복습 계속' : '한 번 더') + '</button></div>';
     return h;
@@ -951,20 +1376,41 @@
      Gemini API
      ============================================================ */
   var GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
+
+  var GROUNDING_RULES = [
+    '[절대 규칙 — 엄격한 근거 제한]',
+    '1. 반드시 아래 원문 자료에 실제로 적힌 사실·수치·기준·표현만 사용하세요.',
+    '2. 원문에 없는 외부 지식, 배경 설명, 일반론, 추측, 최신 제도·법조문·통계·사례를 절대 추가하지 마세요. 당신이 아는 병원 경영 상식도 쓰지 마세요.',
+    '3. 숫자·비율·금액·기간·기준은 원문에 적힌 값과 단위를 그대로 쓰세요. 계산하거나 바꾸지 마세요.',
+    '4. 원문만으로 답할 수 없는 문제는 만들지 마세요. 항목 수가 적어도 됩니다.',
+    '5. 모든 카드와 퀴즈에 sourceQuote를 넣고, 그 안에는 원문에서 글자 그대로 복사한 문장이나 구절만 넣으세요. 원문에 없는 문장을 sourceQuote로 쓰면 안 됩니다.',
+    '6. 해설(explanation)도 원문에 근거해서만 1~2문장으로 쓰세요.'
+  ].join('\n');
+
   var GEN_SCHEMA = {
     type: 'OBJECT',
     properties: {
+      categoryMode: { type: 'STRING', enum: ['existing', 'new'] },
+      categoryId: { type: 'STRING' },
       title: { type: 'STRING' },
+      memoTitle: { type: 'STRING' },
+      summary: { type: 'STRING' },
       notes: {
         type: 'ARRAY', items: {
           type: 'OBJECT',
-          properties: { title: { type: 'STRING' }, lines: { type: 'ARRAY', items: { type: 'STRING' } } },
-          required: ['title', 'lines']
+          properties: {
+            title: { type: 'STRING' },
+            lines: { type: 'ARRAY', items: { type: 'STRING' } },
+            sourceQuote: { type: 'STRING' }
+          },
+          required: ['title', 'lines', 'sourceQuote']
         }
       },
       cards: {
         type: 'ARRAY', items: {
-          type: 'OBJECT', properties: { front: { type: 'STRING' }, back: { type: 'STRING' } }, required: ['front', 'back']
+          type: 'OBJECT',
+          properties: { front: { type: 'STRING' }, back: { type: 'STRING' }, sourceQuote: { type: 'STRING' } },
+          required: ['front', 'back', 'sourceQuote']
         }
       },
       quizzes: {
@@ -975,34 +1421,97 @@
             question: { type: 'STRING' },
             options: { type: 'ARRAY', items: { type: 'STRING' } },
             answer: { type: 'INTEGER' },
-            explanation: { type: 'STRING' }
+            explanation: { type: 'STRING' },
+            sourceQuote: { type: 'STRING' }
           },
-          required: ['type', 'question', 'options', 'answer']
+          required: ['type', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
         }
       }
     },
-    required: ['title', 'notes', 'cards', 'quizzes']
+    required: ['categoryMode', 'title', 'memoTitle', 'summary', 'notes', 'cards', 'quizzes']
+  };
+
+  var VARIANT_SCHEMA = {
+    type: 'OBJECT',
+    properties: {
+      items: {
+        type: 'ARRAY', items: {
+          type: 'OBJECT',
+          properties: {
+            categoryId: { type: 'STRING' },
+            type: { type: 'STRING', enum: ['ox', 'mc', 'blank', 'scenario'] },
+            angle: { type: 'STRING' },
+            question: { type: 'STRING' },
+            options: { type: 'ARRAY', items: { type: 'STRING' } },
+            answer: { type: 'INTEGER' },
+            explanation: { type: 'STRING' },
+            sourceQuote: { type: 'STRING' }
+          },
+          required: ['categoryId', 'type', 'angle', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
+        }
+      }
+    },
+    required: ['items']
   };
 
   function buildPrompt(memo, title) {
     return [
-      '당신은 병원 경영 교육 콘텐츠 설계자입니다. 아래 자료를 혼자 복습하는 학습 세트로 구조화하세요.',
+      '당신은 병원 경영 실무 학습 앱의 정리 도우미입니다. 사용자가 방금 넣은 자료를 "내 지식 노트"로 정리해, 이미 쌓아 둔 카테고리 중 알맞은 곳에 넣거나 새 카테고리를 만듭니다.',
       '',
-      '[규칙]',
-      '1. 자료에 적힌 내용만 근거로 하고, 자료에 없는 수치·법조문·사실을 만들어내지 마세요.',
-      '2. notes: 2~3개 섹션. 각 섹션은 제목과 3~5개 문장. 각 문장에서 핵심 용어 1~2개를 {{이렇게}} 중괄호로 감싸 빈칸 학습이 가능하게 하세요. 한 문장에 3개 이상은 넣지 마세요.',
-      '3. cards: 5~8장. front는 한 문장 질문, back은 핵심만 1~2문장으로.',
-      '4. quizzes: 4~6문항. 유형을 섞으세요 — "ox" 1~2개, "mc" 1~3개, "scenario" 1~2개.',
-      '   ox는 options를 ["O","X"]로, answer는 0(맞음) 또는 1(틀림).',
-      '   mc와 scenario는 options 4개, answer는 0~3 인덱스. scenario는 "상황: …"으로 시작하는 실제 병원 업무 상황을 제시하고 가장 적절한 대응을 고르게 하세요.',
-      '   explanation은 왜 그런지 1~2문장.',
-      '5. 모든 텍스트는 한국어. 환자 이름·연락처 등 개인정보는 넣지 마세요.',
-      '6. title: 자료를 대표하는 짧은 주제명. 비어 있으면 자료에서 정하세요.',
+      GROUNDING_RULES,
+      '',
+      '[카테고리 배정]',
+      '- 아래 [기존 카테고리] 중 이 자료를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
+      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
+      '- 자료 일부만 기존 카테고리와 맞으면, 가장 많이 맞는 하나만 고르세요.',
+      '',
+      '[기존 카테고리]',
+      categoryBrief(),
+      '',
+      '[만들 것]',
+      '- memoTitle: 이번에 넣는 자료를 한 줄로 부르는 이름 (20자 이내)',
+      '- summary: 이 자료의 핵심을 2~3문장으로. 원문 표현을 살릴 것',
+      '- notes: 1~3개 섹션, 각 섹션 2~5문장. 각 문장에서 핵심 용어 1~2개를 {{이렇게}} 중괄호로 감싸 빈칸 학습이 되게 하세요. 한 문장에 3개 이상은 넣지 마세요.',
+      '- cards: 3~8장. front는 원문만으로 답할 수 있는 한 문장 질문, back은 원문 표현으로 1~2문장.',
+      '- quizzes: 3~6문항. 유형을 섞으세요 — "ox" 1~2개, "mc" 1~3개, "scenario" 1~2개.',
+      '  ox는 options를 ["O","X"]로, answer는 0(맞음) 또는 1(틀림).',
+      '  mc와 scenario는 options 4개, answer는 0~3 인덱스.',
+      '  scenario는 "상황: …"으로 시작하는 실제 병원 업무 상황을 제시하고, 원문 기준으로 가장 적절한 대응을 고르게 하세요.',
+      '- 질문 각도도 섞으세요: 수치·기준 확인 / 원인과 결과 / 비교·대조 / 실무 판단',
+      '- 모든 텍스트는 한국어. 환자 이름·연락처 등 개인정보는 넣지 마세요.',
       '',
       '[주제명(사용자 지정)] ' + (title || '(없음 — 자료에서 정할 것)'),
       '',
-      '[자료]',
-      memo
+      '[새 자료]',
+      String(memo || '').slice(0, 20000)
+    ].join('\n');
+  }
+
+  function buildVariantPrompt(corpus, avoid, decks) {
+    return [
+      '당신은 같은 자료를 여러 각도로 되묻는 병원 경영 학습 출제자입니다. 아래 [내 지식 노트]에 있는 내용만으로 새로운 문제 세트를 만드세요.',
+      '',
+      GROUNDING_RULES,
+      '',
+      '[유형 — 네 가지를 고르게 섞으세요]',
+      '- "ox": 맞으면 O, 틀리면 X. options는 ["O","X"], answer는 0 또는 1.',
+      '- "mc": 보기 4개, answer는 0~3.',
+      '- "blank": 원문 문장에서 핵심 표현 하나를 ____로 비운 문장을 question에 넣으세요. 보기 4개 중 원문에 나온 표현을 고르게 하고 answer는 0~3.',
+      '- "scenario": "상황: …"으로 시작하는 실무 상황을 주고, 원문 기준으로 가장 알맞은 대응을 고르게 하세요. 보기 4개.',
+      '',
+      '[질문 각도 — 네 가지를 섞고, 이미 낸 문제와 같은 각도는 피하세요]',
+      '수치·기준 확인 / 원인과 결과 / 비교·대조 / 실무 상황 판단',
+      '',
+      '[이미 낸 문제 — 같은 질문을 다시 내지 마세요]',
+      avoid,
+      '',
+      '[카테고리 id — 각 문제의 categoryId에 자료가 속한 카테고리 id를 정확히 넣으세요]',
+      decks.map(function (d) { return '- ' + d.id + ' = ' + d.title; }).join('\n'),
+      '',
+      '[분량] 6~8문항. 유형과 각도를 골고루 섞으세요.',
+      '',
+      '[내 지식 노트]',
+      corpus
     ].join('\n');
   }
 
@@ -1015,23 +1524,34 @@
   }
 
   function normalizeGenerated(raw, memo, fallbackTitle) {
-    var d = { title: '', notes: [], cards: [], quizzes: [] };
+    var d = { categoryMode: 'new', categoryId: '', title: '', memoTitle: '', summary: '', notes: [], cards: [], quizzes: [] };
     if (!raw || typeof raw !== 'object') throw new Error('AI 응답을 이해하지 못했어요.');
-    d.title = String(raw.title || fallbackTitle || '새 학습 주제').trim().slice(0, 60);
+
+    var rawMode = String(raw.categoryMode || '').toLowerCase();
+    var cid = String(raw.categoryId || '').trim();
+    if (rawMode === 'existing' && cid && deckById(cid)) {
+      d.categoryMode = 'existing';
+      d.categoryId = cid;
+    }
+    d.title = String(raw.title || fallbackTitle || '').trim().slice(0, 60);
+    d.memoTitle = String(raw.memoTitle || '').trim().slice(0, 60);
+    d.summary = String(raw.summary || '').trim().slice(0, 400);
+
     (Array.isArray(raw.notes) ? raw.notes : []).slice(0, 4).forEach(function (n) {
-      var lines = (Array.isArray(n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean);
-      if (n && n.title && lines.length) d.notes.push({ title: String(n.title).slice(0, 60), lines: lines.slice(0, 8) });
+      var lines = (Array.isArray(n && n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean);
+      if (n && n.title && lines.length) {
+        d.notes.push({ title: String(n.title).slice(0, 60), lines: lines.slice(0, 8), sourceQuote: String(n.sourceQuote || '').trim().slice(0, 400) });
+      }
     });
     (Array.isArray(raw.cards) ? raw.cards : []).slice(0, 12).forEach(function (c) {
       var f = String((c && (c.front || c.question)) || '').trim();
       var b = String((c && (c.back || c.answer)) || '').trim();
-      if (f && b) d.cards.push({ front: f.slice(0, 300), back: b.slice(0, 600) });
+      if (f && b) d.cards.push({ front: f.slice(0, 300), back: b.slice(0, 600), sourceQuote: String((c && c.sourceQuote) || '').trim().slice(0, 400) });
     });
     (Array.isArray(raw.quizzes) ? raw.quizzes : []).slice(0, 10).forEach(function (q) {
       if (!q) return;
       var rawType = String(q.type || '').toLowerCase();
-      var isOx = rawType === 'ox' ||
-        (Array.isArray(q.options) && q.options.length === 2 && String(q.options[0]).toUpperCase() === 'O');
+      var isOx = rawType === 'ox' || (Array.isArray(q.options) && q.options.length === 2 && String(q.options[0]).toUpperCase() === 'O');
       var isSc = !isOx && (rawType.indexOf('scenario') >= 0 || rawType.indexOf('case') >= 0 || rawType.indexOf('시나리오') >= 0 || rawType.indexOf('상황') >= 0);
       var text = String(q.question || q.q || '').trim();
       if (!text) return;
@@ -1046,13 +1566,58 @@
         while (opts.length < 4) opts.push('보기 ' + (opts.length + 1));
         ans = clamp(Number(ans) || 0, 0, 3);
       }
-      d.quizzes.push({ type: isOx ? 'ox' : (isSc ? 'scenario' : 'mc'), q: text.slice(0, 400), options: opts, answer: ans, explain: String(q.explanation || q.explain || '').slice(0, 500) });
+      d.quizzes.push({
+        type: isOx ? 'ox' : (isSc ? 'scenario' : 'mc'),
+        q: text.slice(0, 400),
+        options: opts,
+        answer: ans,
+        explain: String(q.explanation || q.explain || '').slice(0, 500),
+        sourceQuote: String(q.sourceQuote || '').trim().slice(0, 400)
+      });
     });
     if (!d.notes.length && !d.cards.length && !d.quizzes.length) throw new Error('AI가 만든 항목이 없어요. 자료를 조금 더 넣고 다시 시도해 주세요.');
-    if (!raw.title && !fallbackTitle) {
-      d.title = memo.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0].slice(0, 40) || '새 학습 주제';
+    if (!d.title) {
+      d.title = memo.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0].slice(0, 40) || '새 카테고리';
     }
+    if (d.categoryMode === 'existing') d.title = deckById(d.categoryId).title;
     return d;
+  }
+
+  function normalizeVariants(raw, decks) {
+    var out = [];
+    var allowed = decks.map(function (d) { return d.id; });
+    var seen = {};
+    db.decks.forEach(function (d) { (d.quizzes || []).forEach(function (q) { seen[String(q.q).trim()] = true; }); });
+    var arr = raw && Array.isArray(raw.items) ? raw.items : [];
+    arr.slice(0, 10).forEach(function (v) {
+      if (!v) return;
+      var t = String(v.type || '').toLowerCase();
+      var type = t === 'ox' ? 'ox' : t === 'scenario' ? 'scenario' :
+        (t === 'blank' || t === 'fill' || t === 'cloze' || t.indexOf('빈칸') >= 0) ? 'blank' : 'mc';
+      var question = String(v.question || v.q || '').trim();
+      if (!question || seen[question]) return;
+      var opts = Array.isArray(v.options) ? v.options.map(function (o) { return String(o).trim(); }).filter(Boolean) : [];
+      var ans = v.answer;
+      if (type === 'ox') {
+        opts = ['O', 'X'];
+        if (typeof ans === 'string') ans = /^o|맞|true/i.test(ans) ? 0 : 1;
+        ans = Number(ans) === 1 ? 1 : 0;
+      } else {
+        opts = opts.slice(0, 4);
+        if (opts.length < 2) return;
+        ans = clamp(Number(ans) || 0, 0, opts.length - 1);
+      }
+      var deckId = String(v.categoryId || '').trim();
+      if (allowed.indexOf(deckId) < 0) deckId = allowed[0];
+      seen[question] = true;
+      out.push({
+        categoryId: deckId, type: type, angle: String(v.angle || '').slice(0, 40),
+        question: question.slice(0, 400), options: opts, answer: ans,
+        explanation: String(v.explanation || '').slice(0, 500),
+        sourceQuote: String(v.sourceQuote || '').trim().slice(0, 400)
+      });
+    });
+    return out;
   }
 
   function apiError(status, body) {
@@ -1066,14 +1631,14 @@
     return 'Gemini 요청에 실패했어요 (HTTP ' + status + '). ' + (msg || '');
   }
 
-  async function generateFromMemo(memo, title) {
+  async function callGemini(prompt, schema, temperature) {
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
     var bodyReq = {
-      contents: [{ role: 'user', parts: [{ text: buildPrompt(memo, title) }] }],
+      contents: [{ role: 'user', parts: [{ text: prompt }] }],
       generationConfig: {
-        temperature: 0.4,
+        temperature: temperature == null ? 0.4 : temperature,
         responseMimeType: 'application/json',
-        responseSchema: GEN_SCHEMA
+        responseSchema: schema
       }
     };
     var url = GEMINI + '/models/' + encodeURIComponent(settings.model) + ':generateContent?key=' + encodeURIComponent(apiKey);
@@ -1092,7 +1657,47 @@
     var cand = (data.candidates || [])[0] || {};
     var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
     if (!text) throw new Error('AI 응답이 비어 있어요. 다시 시도해 주세요.');
-    return normalizeGenerated(parseJsonLoose(text), memo, title);
+    return parseJsonLoose(text);
+  }
+
+  async function generateFromMemo(memo, title) {
+    var raw = await callGemini(buildPrompt(memo, title), GEN_SCHEMA, 0.35);
+    return normalizeGenerated(raw, memo, title);
+  }
+
+  async function generateVariants(scopeDeckId) {
+    if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
+    var scoped = scopeDeckId && scopeDeckId !== 'all';
+    var decks = scoped
+      ? [deckById(scopeDeckId)].filter(Boolean)
+      : db.decks.filter(function (d) { return (d.memos || []).length || (d.notes || []).length; });
+    if (!decks.length) throw new Error('출제할 내 자료가 없어요. 먼저 업무 메모를 추가해 주세요.');
+
+    var corpus = decks.map(function (d) {
+      return '### 카테고리: ' + d.title + ' (id: ' + d.id + ')\n' + deckKnowledge(d);
+    }).join('\n\n').slice(0, 24000);
+    var avoid = recentQuestionList(scopeDeckId);
+
+    var raw = await callGemini(buildVariantPrompt(corpus, avoid, decks), VARIANT_SCHEMA, 0.9);
+    var items = normalizeVariants(raw, decks);
+    if (!items.length) throw new Error('새 문제를 만들지 못했어요. 조금 뒤 다시 시도해 주세요.');
+
+    var created = [];
+    items.forEach(function (v) {
+      var deck = deckById(v.categoryId) || decks[0];
+      var quiz = {
+        id: uid('q'), type: v.type, q: v.question, options: v.options, answer: v.answer,
+        explain: v.explanation, sourceQuote: v.sourceQuote, angle: v.angle,
+        origin: 'variant', memoId: null, createdAt: nowIso()
+      };
+      deck.quizzes.push(quiz);
+      var key = 'q:' + deck.id + ':' + quiz.id;
+      db.srs[key] = newSrs(today(), 0);
+      created.push({ key: key, deckId: deck.id, kind: quizKind(quiz), refId: quiz.id });
+    });
+    decks.forEach(trimVariants);
+    persist();
+    return created;
   }
 
   async function testConnection() {
@@ -1119,31 +1724,65 @@
   function nextColor() { return db.decks.length % 5; }
 
   function saveDraft() {
-    var d = ui.add.draft;
+    var a = ui.add, d = a.draft;
     if (!d) return;
-    if (!d.cards.length && !d.quizzes.length && !d.notes.length) { toast('저장할 항목이 없어요.', true); return; }
-    var deck = {
-      id: uid('deck'),
-      title: (d.title || '새 학습 주제').trim().slice(0, 60),
-      source: 'ai',
-      color: nextColor(),
-      createdAt: new Date().toISOString(),
-      notes: d.notes.map(function (n) { return { id: uid('n'), title: n.title, lines: n.lines.filter(Boolean) }; }),
-      cards: d.cards.map(function (c) { return { id: uid('c'), front: c.front, back: c.back }; }),
-      quizzes: d.quizzes.map(function (q) {
-        return { id: uid('q'), type: q.type, q: q.q, options: q.options.slice(), answer: q.answer, explain: q.explain || '' };
-      })
+    if (!d.notes.length && !d.cards.length && !d.quizzes.length) { toast('저장할 항목이 없어요.', true); return; }
+
+    var target = resolveTargetDeck();
+    var now = nowIso();
+    var created = target ? target : {
+      id: uid('deck'), title: String(d.title || '').trim().slice(0, 60) || '새 카테고리',
+      source: 'ai', color: nextColor(), createdAt: now, updatedAt: now,
+      memos: [], notes: [], cards: [], quizzes: []
     };
-    db.decks.push(deck);
-    itemsOfDeck(deck).forEach(function (it) { db.srs[it.key] = newSrs(today(), 0); });
+    if (!target) db.decks.push(created);
+
+    var memoId = uid('m');
+    created.memos.push({
+      id: memoId,
+      title: String(d.memoTitle || '').trim().slice(0, 60) || ('메모 ' + (created.memos.length + 1)),
+      summary: String(d.summary || '').trim().slice(0, 400),
+      text: String(a.text || '').trim().slice(0, 40000),
+      addedAt: now
+    });
+
+    var newKeys = [];
+    d.notes.forEach(function (n) {
+      if (!n.title || !n.lines || !n.lines.length) return;
+      var note = { id: uid('n'), title: String(n.title).slice(0, 60), lines: n.lines.filter(Boolean).slice(0, 8), sourceQuote: String(n.sourceQuote || '').slice(0, 400), memoId: memoId, createdAt: now };
+      created.notes.push(note);
+      newKeys.push('n:' + created.id + ':' + note.id);
+    });
+    d.cards.forEach(function (c) {
+      if (!c.front || !c.back) return;
+      var card = { id: uid('c'), front: String(c.front).slice(0, 300), back: String(c.back).slice(0, 600), sourceQuote: String(c.sourceQuote || '').slice(0, 400), memoId: memoId, createdAt: now };
+      created.cards.push(card);
+      newKeys.push('c:' + created.id + ':' + card.id);
+    });
+    d.quizzes.forEach(function (q) {
+      var type = quizKind(q);
+      var quiz = {
+        id: uid('q'), type: type, q: String(q.q).slice(0, 400), options: (q.options || []).slice(),
+        answer: q.answer, explain: String(q.explain || '').slice(0, 500),
+        sourceQuote: String(q.sourceQuote || '').slice(0, 400), memoId: memoId, origin: 'memo', createdAt: now
+      };
+      created.quizzes.push(quiz);
+      newKeys.push('q:' + created.id + ':' + quiz.id);
+    });
+    newKeys.forEach(function (k) { db.srs[k] = newSrs(today(), 0); });
+    created.updatedAt = now;
     persist();
-    ui.add = { mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '', draft: null, directDeck: '', directTitle: '', directFront: '', directBack: '' };
-    ui.deckId = deck.id;
+
+    var added = newKeys.length;
+    var merged = !!target;
+    ui.add = blankAdd();
+    ui.deckId = created.id;
     ui.seg = 'notes';
+    ui.revealed = {};
     ui.view = 'deck';
     render();
     screenEl.scrollTop = 0;
-    toast('자료함에 저장했어요 · ' + deck.title);
+    toast((merged ? '「' + created.title + '」에 ' : '「' + created.title + '」을 만들고 ') + added + '개 항목을 쌓았어요');
   }
 
   function saveDirectCard() {
@@ -1153,14 +1792,14 @@
     var deck = null;
     if (a.directDeck === '__new') {
       var t = a.directTitle.trim();
-      if (!t) { toast('새 주제 이름을 입력해 주세요.', true); return; }
-      deck = { id: uid('deck'), title: t.slice(0, 60), source: 'manual', color: nextColor(), createdAt: new Date().toISOString(), notes: [], cards: [], quizzes: [] };
+      if (!t) { toast('새 카테고리 이름을 입력해 주세요.', true); return; }
+      deck = { id: uid('deck'), title: t.slice(0, 60), source: 'manual', color: nextColor(), createdAt: nowIso(), updatedAt: nowIso(), memos: [], notes: [], cards: [], quizzes: [] };
       db.decks.push(deck);
     } else {
       deck = deckById(a.directDeck);
-      if (!deck) { toast('카드를 저장할 주제를 선택해 주세요.', true); return; }
+      if (!deck) { toast('카드를 저장할 카테고리를 선택해 주세요.', true); return; }
     }
-    var card = { id: uid('c'), front: front, back: back };
+    var card = { id: uid('c'), front: front, back: back, sourceQuote: '', memoId: null, createdAt: nowIso() };
     deck.cards.push(card);
     db.srs['c:' + deck.id + ':' + card.id] = newSrs(today(), 0);
     persist();
@@ -1172,7 +1811,7 @@
 
   function exportData() {
     var payload = {
-      app: 'hospital-management-study', version: 1, exportedAt: new Date().toISOString(),
+      app: 'hospital-management-study', version: SCHEMA_VERSION, appVersion: APP_VERSION, exportedAt: nowIso(),
       settings: { model: settings.model },
       data: db
     };
@@ -1198,21 +1837,22 @@
       if (!data || !Array.isArray(data.decks)) { toast('이 앱의 백업 파일이 아니에요.', true); return; }
       confirmDialog({
         title: '백업을 가져올까요?',
-        message: '현재 주제 ' + db.decks.length + '개가 백업 파일의 주제 <b>' + data.decks.length + '개</b>로 바뀝니다. 지금 학습 기록은 덮어써져요.',
+        message: '현재 카테고리 ' + db.decks.length + '개가 백업 파일의 카테고리 <b>' + data.decks.length + '개</b>로 바뀝니다. 지금 학습 기록은 덮어써져요.',
         ok: '가져오기',
         danger: true,
         onOk: function () {
           db = {
-            version: 1,
+            version: SCHEMA_VERSION,
             decks: data.decks,
             srs: data.srs || {},
             log: Array.isArray(data.log) ? data.log : [],
             daily: data.daily || {},
-            createdAt: data.createdAt || new Date().toISOString()
+            createdAt: data.createdAt || nowIso()
           };
           if (payload.settings && payload.settings.model) { settings.model = payload.settings.model; persistSettings(); }
+          migrate();
           persist();
-          ui.view = 'library'; ui.deckId = null; ui.session = null;
+          ui.view = 'library'; ui.deckId = null; ui.session = null; ui.gen = null;
           render();
           toast('백업을 복원했어요.');
         }
@@ -1224,8 +1864,6 @@
   /* ============================================================
      이벤트
      ============================================================ */
-  function bindAppbarActions() {}
-
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest('[data-act]');
     if (!el) return;
@@ -1284,9 +1922,22 @@
       case 'start-all': startSession({ mode: 'all' }); break;
       case 'start-all-cards': startSession({ mode: 'cards' }); break;
       case 'start-weak': startSession({ mode: 'weak' }); break;
+      case 'start-types': startSession({ mode: 'types' }); break;
       case 'start-deck-mixed': startSession({ mode: 'deck', deckId: el.getAttribute('data-deck') }); break;
       case 'start-deck-cards': startSession({ mode: 'cards', deckId: el.getAttribute('data-deck') }); break;
       case 'start-deck-quiz': startSession({ mode: 'quiz', deckId: el.getAttribute('data-deck') }); break;
+
+      case 'variant-all': startVariantGen('all'); break;
+      case 'variant-deck': startVariantGen(el.getAttribute('data-deck') || 'all'); break;
+      case 'gen-retry': startVariantGen((ui.gen && ui.gen.scope) || 'all'); break;
+      case 'gen-cancel': {
+        var scope = ui.gen && ui.gen.scope;
+        ui.gen = null;
+        ui.view = scope && scope !== 'all' ? 'deck' : 'home';
+        if (ui.view === 'deck') ui.deckId = scope;
+        render(); screenEl.scrollTop = 0;
+        break;
+      }
 
       case 'flip': {
         var s = ui.session;
@@ -1344,6 +1995,12 @@
         startSession({ mode: dueItems().length ? 'mixed' : 'all' });
         break;
       }
+      case 'summary-variant': {
+        var sc = el.getAttribute('data-scope') || 'all';
+        ui.session = null;
+        startVariantGen(sc);
+        break;
+      }
 
       /* 자료 추가 */
       case 'add-mode':
@@ -1352,17 +2009,6 @@
         ui.add.error = '';
         render();
         break;
-      case 'fill-memo': {
-        var memos = (window.HMS_SAMPLES && window.HMS_SAMPLES.memos) || [];
-        var m = memos.filter(function (x) { return x.id === el.getAttribute('data-memo'); })[0];
-        if (!m) break;
-        ui.add.text = m.text;
-        ui.add.title = ui.add.title || m.title;
-        ui.add.memo = m.label;
-        render();
-        toast('샘플 메모를 넣었어요.');
-        break;
-      }
       case 'pick-file': {
         var fi = document.getElementById('fileInput');
         if (fi) fi.click();
@@ -1403,7 +2049,7 @@
       case 'clear-key':
         confirmDialog({
           title: 'API 키를 삭제할까요?',
-          message: 'AI 자료 생성 기능을 쓰려면 다시 키를 넣어야 해요. 학습 데이터는 그대로 남습니다.',
+          message: 'AI 자료 정리·출제 기능을 쓰려면 다시 키를 넣어야 해요. 학습 데이터는 그대로 남습니다.',
           ok: '삭제', danger: true,
           onOk: function () { apiKey = ''; localStorage.removeItem(API_KEY); render(); toast('API 키를 삭제했어요.'); }
         });
@@ -1420,16 +2066,16 @@
       case 'reset-data':
         confirmDialog({
           title: '전체 초기화할까요?',
-          message: '모든 주제와 학습 기록, 진도가 지워지고 기본 샘플 3개로 돌아갑니다. 되돌릴 수 없어요.',
+          message: '모든 카테고리·메모·학습 기록이 지워지고 빈 상태로 돌아갑니다. 되돌릴 수 없어요.',
           ok: '초기화', danger: true,
           onOk: function () {
             localStorage.removeItem(DB_KEY);
             localStorage.removeItem(SET_KEY);
-            settings = { model: 'gemini-2.5-flash' };
+            settings = { model: DEFAULT_MODEL };
             seed();
-            ui.view = 'home'; ui.session = null; ui.deckId = null;
+            ui.view = 'home'; ui.session = null; ui.gen = null; ui.deckId = null; ui.add = blankAdd();
             render(); screenEl.scrollTop = 0;
-            toast('초기화했어요.');
+            toast('초기화했어요. 첫 메모를 넣어 보세요.');
           }
         });
         break;
@@ -1442,8 +2088,8 @@
         var dk = deckById(dkId);
         if (!dk) break;
         confirmDialog({
-          title: '이 주제를 삭제할까요?',
-          message: '「' + esc(dk.title) + '」의 노트·카드·퀴즈와 학습 진도가 함께 지워집니다. 되돌릴 수 없어요.',
+          title: '이 카테고리를 삭제할까요?',
+          message: '「' + esc(dk.title) + '」의 메모·노트·카드·퀴즈와 학습 진도가 함께 지워집니다. 되돌릴 수 없어요.',
           ok: '삭제', danger: true,
           onOk: function () {
             db.decks = db.decks.filter(function (x) { return x.id !== dkId; });
@@ -1451,8 +2097,26 @@
             persist();
             ui.deckId = null; ui.view = 'library';
             render(); screenEl.scrollTop = 0;
-            toast('주제를 삭제했어요.');
+            toast('카테고리를 삭제했어요.');
           }
+        });
+        break;
+      }
+      case 'edit':
+        openEdit(el.getAttribute('data-kind'), el.getAttribute('data-deck'), el.getAttribute('data-id'));
+        break;
+      case 'edit-save': saveEdit(); break;
+      case 'edit-cancel': closeEdit(); break;
+      case 'edit-del': {
+        var ed = ui.edit;
+        if (!ed) break;
+        var msg = ed.kind === 'memo' ? '이 원문 메모를 삭제할까요? 이 메모에서 정리된 노트·카드·퀴즈는 그대로 남습니다.' :
+          ed.kind === 'note' ? '이 핵심 노트를 삭제할까요? 학습 진도도 함께 지워집니다.' :
+          ed.kind === 'card' ? '이 플래시카드를 삭제할까요?' : '이 퀴즈를 삭제할까요?';
+        confirmDialog({
+          title: '삭제할까요?', message: msg, ok: '삭제', danger: true,
+          onOk: deleteEditItem,
+          onCancel: renderEdit
         });
         break;
       }
@@ -1524,6 +2188,10 @@
       ui.add.directDeck = el.value;
       render();
     }
+    if (el.id === 'targetSel') {
+      ui.add.targetSel = el.value;
+      render();
+    }
     if (el.getAttribute && el.getAttribute('data-bind') === 'model') {
       settings.model = el.value; persistSettings();
     }
@@ -1558,6 +2226,7 @@
     generateFromMemo(a.text.trim(), a.title.trim()).then(function (draft) {
       timers.forEach(clearTimeout);
       a.draft = draft;
+      a.targetSel = '__auto';
       a.stage = 'preview';
       a.error = '';
       render();
@@ -1568,6 +2237,32 @@
       a.error = err && err.message ? err.message : '생성에 실패했어요.';
       render();
       toast(a.error, true);
+    });
+  }
+
+  /* 새 각도로 출제 실행 */
+  function startVariantGen(scope) {
+    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
+    if (!hasKnowledge()) { toast('먼저 내 업무 메모를 추가해 주세요.', true); return; }
+    ui.session = null;
+    ui.gen = { scope: scope || 'all', step: 0, stage: 'loading', error: '' };
+    ui.view = 'gen';
+    render();
+    screenEl.scrollTop = 0;
+    var timers = [];
+    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 1; render(); } }, 1500));
+    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 2; render(); } }, 3600));
+
+    generateVariants(scope || 'all').then(function (items) {
+      timers.forEach(clearTimeout);
+      startSession({ mode: 'variant', items: items, scope: scope || 'all', title: '새 각도 출제' });
+      toast('새 각도로 ' + items.length + '문제를 만들었어요.');
+    }).catch(function (err) {
+      timers.forEach(clearTimeout);
+      if (!ui.gen) return;
+      ui.gen.stage = 'error';
+      ui.gen.error = err && err.message ? err.message : '출제에 실패했어요.';
+      render();
     });
   }
 
@@ -1594,6 +2289,7 @@
       case 'library': html = renderLibrary(); break;
       case 'deck': html = renderDeck(); break;
       case 'add': html = renderAdd(); break;
+      case 'gen': html = renderGen(); break;
       case 'stats': html = renderStats(); break;
       case 'settings': html = renderSettings(); break;
       case 'study': html = renderStudy(); break;
@@ -1625,11 +2321,24 @@
 
   // 다른 스크립트(테스트)에서 상태를 확인할 수 있게 최소 노출
   window.HMS = {
-    version: '1.0.0',
+    version: APP_VERSION,
     getState: function () {
-      return { view: ui.view, decks: db.decks.length, due: dueItems().length, todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model, session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode } : null };
+      var memos = 0, quizzes = 0, variants = 0;
+      db.decks.forEach(function (d) {
+        memos += (d.memos || []).length;
+        quizzes += d.quizzes.length;
+        variants += d.quizzes.filter(function (q) { return q.origin === 'variant'; }).length;
+      });
+      return {
+        view: ui.view, decks: db.decks.length, due: dueItems().length,
+        todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model,
+        memos: memos, quizzes: quizzes, variants: variants,
+        addStage: ui.add.stage, targetSel: ui.add.targetSel,
+        session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null
+      };
     },
-    storageKey: DB_KEY
+    storageKey: DB_KEY,
+    version_: APP_VERSION
   };
 
   boot();

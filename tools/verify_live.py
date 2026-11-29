@@ -5,56 +5,149 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-Gemini 생성 흐름은 실제 키 없이 검증하기 위해 generativelanguage.googleapis.com 요청을
-모킹합니다. 그 외 모든 동작은 실제 라이브 페이지에서 수행합니다.
+검증 범위 (v1.2.0)
+- 앱 이름/매니페스트/서비스 워커 캐시 버전
+- 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
+- 메모 → AI 정리 → (기존 카테고리 추천/새 카테고리) 미리보기 → 누적 저장
+- 엄격한 그라운딩 프롬프트·responseSchema(sourceQuote) 전송 확인
+- 축적 메모·노트·카드·퀴즈 열람/수정/삭제
+- 수정 내용이 '새 각도로 출제' 프롬프트에 반영되는지
+- 다유형 변형 출제(OX·4지선다·빈칸·시나리오) 세션 및 내 메모 근거 표시
+- v1 샘플 데이터 마이그레이션(샘플 제거, 사용자 자료 보존)
+- 통계·백업·PWA 오프라인
+
+Gemini 호출은 실제 키 없이 응답을 모킹하고, 전송된 프롬프트/스키마를 검사합니다.
 """
 import json
 import os
+import re
 import sys
 import time
+import urllib.error
+import urllib.request
 
 from playwright.sync_api import sync_playwright
 
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else 'https://ceoworks-24.github.io/hospital-management-study/'
 OUT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_KEY = 'AIzaSyTESTKEY_for_ui_verification_000000'
-MOCK_TITLE = '11월 4주 주간 운영회의 (AI 검증)'
+CAT1 = '12월 운영회의 손익 점검'
 
-MOCK_GEN = {
-    'title': '11월 4주 주간 운영회의',
+MEMO_1 = (
+    '11월 4주 주간 운영회의 메모\n\n'
+    '1. 11월 외래 건수는 전월 대비 3% 증가했지만 비급여 매출은 2% 감소했다. 원인은 건강검진 시즌 종료와 미용 시술 경쟁 심화로 파악됨.\n'
+    '2. 청구 삭감률이 2.1%로 목표(1.5%)를 넘었다. 삭감 상위 항목은 재활치료(35%)와 검사료(22%)였고, 대부분 기록 미비와 급여기준 미충족이 원인.\n'
+    '3. 입원 병상 가동률은 78%로 목표 85%에 못 미친다. 퇴원 지연 환자가 평균 1.8일 발생해 병상 회전이 느려짐.\n'
+    '4. 내년 예산은 인건비 4% 인상, 장비 투자 3억 원(영상장비 교체)을 가정해 편성. 손익분기점은 월 매출 9.2억 원으로 계산됨.\n'
+    '5. 다음 주 과제: 삭감 상위 항목 원인 분석, 퇴원 프로세스 개선안, 비급여 가격 재점검.'
+)
+MEMO_2 = (
+    '두 번째 메모 — 12월 첫 주 운영 점검\n\n'
+    '1. 재활치료 삭감률은 3.4%로 전월 2.1%보다 올랐다. 삭감 사유 코드 상위는 기록 미비였다.\n'
+    '2. 병상 가동률은 81%로 78%에서 소폭 올랐지만 목표 85%에는 미달했다.\n'
+    '3. 다음 주 과제: 재활치료 기록 서식 표준화, 퇴원 예정 환자 사전 점검.'
+)
+EDIT_LINE = '수정된문장: 삭감률 목표는 1.5%이고 이번 달은 2.1%다.'
+EDIT_NOTE_TITLE = '수정된 노트 제목'
+
+GEN_NEW = {
+    'categoryMode': 'new',
+    'categoryId': '',
+    'title': CAT1,
+    'memoTitle': '11월 4주 운영회의',
+    'summary': '외래는 3% 늘었지만 비급여 매출은 2% 줄었고, 삭감률 2.1%와 가동률 78%가 과제로 남았다.',
     'notes': [
         {'title': '손익·청구 점검', 'lines': [
             '11월 외래 건수는 전월 대비 {{3% 증가}}했지만 비급여 매출은 {{2% 감소}}했다.',
             '청구 삭감률이 목표 {{1.5%}}를 넘은 {{2.1%}}로 기록됐다.',
-            '병상 가동률은 {{78%}}로 목표 85%에 미달했다.'
-        ]},
-        {'title': '내년 예산 가정', 'lines': [
-            '인건비 {{4% 인상}}과 장비 투자 {{3억 원}}을 가정해 예산을 편성했다.',
+            '삭감 상위 항목은 {{재활치료}}(35%)와 {{검사료}}(22%)였다.'
+        ], 'sourceQuote': '11월 외래 건수는 전월 대비 3% 증가했지만 비급여 매출은 2% 감소했다.'},
+        {'title': '병상·예산', 'lines': [
+            '병상 가동률은 {{78%}}로 목표 85%에 미달했고, 퇴원 지연이 평균 {{1.8일}} 발생했다.',
+            '내년 예산은 인건비 {{4% 인상}}과 장비 투자 {{3억 원}}을 가정했다.',
             '손익분기점은 월 매출 {{9.2억 원}}으로 계산됐다.'
-        ]}
+        ], 'sourceQuote': '입원 병상 가동률은 78%로 목표 85%에 못 미친다.'}
     ],
     'cards': [
-        {'front': '11월 비급여 매출이 감소한 두 가지 원인은?', 'back': '건강검진 시즌 종료와 미용 시술 경쟁 심화'},
-        {'front': '삭감 상위 두 항목은?', 'back': '재활치료(35%)와 검사료(22%)'},
-        {'front': '병상 가동률 목표와 실제는?', 'back': '목표 85%, 실제 78% — 퇴원 지연이 평균 1.8일'},
-        {'front': '내년 예산의 손익분기점은?', 'back': '월 매출 9.2억 원'},
-        {'front': '삭감의 주요 원인은?', 'back': '진료기록 미비와 급여기준 미충족'}
+        {'front': '11월 비급여 매출이 감소한 두 가지 원인은?', 'back': '건강검진 시즌 종료와 미용 시술 경쟁 심화', 'sourceQuote': '원인은 건강검진 시즌 종료와 미용 시술 경쟁 심화로 파악됨.'},
+        {'front': '삭감 상위 두 항목은?', 'back': '재활치료(35%)와 검사료(22%)', 'sourceQuote': '삭감 상위 항목은 재활치료(35%)와 검사료(22%)였고'},
+        {'front': '병상 가동률 목표와 실제는?', 'back': '목표 85%, 실제 78%', 'sourceQuote': '입원 병상 가동률은 78%로 목표 85%에 못 미친다.'},
+        {'front': '내년 예산의 손익분기점은?', 'back': '월 매출 9.2억 원', 'sourceQuote': '손익분기점은 월 매출 9.2억 원으로 계산됨.'},
+        {'front': '청구 삭감의 주요 원인은?', 'back': '진료기록 미비와 급여기준 미충족', 'sourceQuote': '대부분 기록 미비와 급여기준 미충족이 원인.'}
     ],
     'quizzes': [
         {'type': 'ox', 'question': '11월 병상 가동률은 목표치를 넘었다.', 'options': ['O', 'X'], 'answer': 1,
-         'explanation': '가동률은 78%로 목표 85%에 미달했습니다.'},
+         'explanation': '가동률은 78%로 목표 85%에 미달했습니다.', 'sourceQuote': '입원 병상 가동률은 78%로 목표 85%에 못 미친다.'},
         {'type': 'mc', 'question': '내년 예산에서 가정한 손익분기점은?',
          'options': ['월 8.2억 원', '월 9.2억 원', '월 10.4억 원', '월 7.5억 원'], 'answer': 1,
-         'explanation': '인건비·장비 투자를 반영해 월 매출 9.2억 원으로 계산했습니다.'},
-        {'type': 'scenario', 'question': '상황: 재활치료 삭감률이 4%로 급증했다. 가장 먼저 할 일은?',
-         'options': ['삭감분을 다음 달 청구에 더한다', '삭감 사유 코드를 분석한다', '재활치료를 비급여로 전환한다', '청구를 미룬다'], 'answer': 1,
-         'explanation': '삭감 사유 코드 분석으로 기록·급여기준 미비를 찾는 것이 우선입니다.'},
+         'explanation': '인건비·장비 투자를 반영해 월 매출 9.2억 원으로 계산했습니다.', 'sourceQuote': '손익분기점은 월 매출 9.2억 원으로 계산됨.'},
+        {'type': 'scenario', 'question': '상황: 재활치료 삭감률이 4%로 급증했다. 원문 기준 다음 주 과제는?',
+         'options': ['삭감분을 다음 달 청구에 더한다', '삭감 상위 항목 원인을 분석한다', '재활치료를 비급여로 전환한다', '청구를 미룬다'], 'answer': 1,
+         'explanation': '원문의 다음 주 과제에 삭감 상위 항목 원인 분석이 적혀 있습니다.', 'sourceQuote': '다음 주 과제: 삭감 상위 항목 원인 분석'},
         {'type': 'ox', 'question': '11월 외래 건수는 전월 대비 증가했다.', 'options': ['O', 'X'], 'answer': 0,
-         'explanation': '외래 건수는 3% 증가했습니다.'}
+         'explanation': '외래 건수는 3% 증가했습니다.', 'sourceQuote': '11월 외래 건수는 전월 대비 3% 증가했지만'}
     ]
 }
 
+GEN_EXISTING = {
+    'categoryMode': 'existing',
+    'categoryId': '__CATEGORY_ID__',
+    'title': '',
+    'memoTitle': '12월 첫 주 운영 점검',
+    'summary': '재활치료 삭감률이 3.4%로 올랐고 가동률은 81%로 소폭 개선됐다.',
+    'notes': [
+        {'title': '12월 첫 주 점검', 'lines': [
+            '재활치료 삭감률은 {{3.4%}}로 전월 2.1%보다 올랐다.',
+            '병상 가동률은 {{81%}}로 78%에서 소폭 올랐다.'
+        ], 'sourceQuote': '재활치료 삭감률은 3.4%로 전월 2.1%보다 올랐다.'}
+    ],
+    'cards': [
+        {'front': '12월 첫 주 재활치료 삭감률은?', 'back': '3.4%', 'sourceQuote': '재활치료 삭감률은 3.4%로 전월 2.1%보다 올랐다.'},
+        {'front': '12월 첫 주 병상 가동률은?', 'back': '81%', 'sourceQuote': '병상 가동률은 81%로 78%에서 소폭 올랐다.'}
+    ],
+    'quizzes': [
+        {'type': 'ox', 'question': '12월 첫 주 병상 가동률은 81%였다.', 'options': ['O', 'X'], 'answer': 0,
+         'explanation': '가동률은 81%로 기록됐습니다.', 'sourceQuote': '병상 가동률은 81%로 78%에서 소폭 올랐다.'},
+        {'type': 'mc', 'question': '12월 첫 주 재활치료 삭감의 상위 사유는?',
+         'options': ['기록 미비', '급여기준 초과', '환자 본인부담 미납', '청구 지연'], 'answer': 0,
+         'explanation': '삭감 사유 코드 상위는 기록 미비였습니다.', 'sourceQuote': '삭감 사유 코드 상위는 기록 미비였다.'}
+    ]
+}
+
+VARIANTS = [
+    {'type': 'ox', 'angle': '수치·기준 확인', 'question': '새각도1 — 11월 외래 건수는 전월 대비 3% 증가했다.',
+     'options': ['O', 'X'], 'answer': 0, 'explanation': '원문에 3% 증가로 적혀 있습니다.',
+     'sourceQuote': '11월 외래 건수는 전월 대비 3% 증가했지만'},
+    {'type': 'blank', 'angle': '수치·기준 확인', 'question': '새각도2 — 청구 삭감률은 목표 ____를 넘은 2.1%였다.',
+     'options': ['1.5%', '2.1%', '3%', '78%'], 'answer': 0, 'explanation': '목표는 1.5%입니다.',
+     'sourceQuote': '청구 삭감률이 2.1%로 목표(1.5%)를 넘었다.'},
+    {'type': 'mc', 'angle': '원인과 결과', 'question': '새각도3 — 병상 회전이 느려진 원인으로 원문에 적힌 것은?',
+     'options': ['퇴원 지연', '검사 장비 부족', '간호 인력 부족', '외래 증가'], 'answer': 0,
+     'explanation': '퇴원 지연 환자가 평균 1.8일 발생했습니다.',
+     'sourceQuote': '퇴원 지연 환자가 평균 1.8일 발생해 병상 회전이 느려짐.'},
+    {'type': 'scenario', 'angle': '실무 상황 판단', 'question': '새각도4 — 상황: 삭감률이 목표를 넘었다. 원문 기준 다음 주 과제는?',
+     'options': ['삭감 상위 항목 원인 분석', '비급여 가격 인상', '청구 건수 축소', '병상 수 확대'], 'answer': 0,
+     'explanation': '원문의 다음 주 과제에 원인 분석이 있습니다.',
+     'sourceQuote': '다음 주 과제: 삭감 상위 항목 원인 분석'},
+    {'type': 'ox', 'angle': '비교·대조', 'question': '새각도5 — 12월 첫 주 재활치료 삭감률은 3.4%로 전월 2.1%보다 높다.',
+     'options': ['O', 'X'], 'answer': 0, 'explanation': '3.4%로 전월 2.1%보다 올랐습니다.',
+     'sourceQuote': '재활치료 삭감률은 3.4%로 전월 2.1%보다 올랐다.'},
+    {'type': 'blank', 'angle': '비교·대조', 'question': '새각도6 — 12월 첫 주 병상 가동률은 ____였다.',
+     'options': ['81%', '78%', '85%', '3.4%'], 'answer': 0, 'explanation': '81%로 기록됐습니다.',
+     'sourceQuote': '병상 가동률은 81%로 78%에서 소폭 올랐다.'},
+    {'type': 'mc', 'angle': '수치·기준 확인', 'question': '새각도7 — 12월 첫 주 삭감 사유 코드 상위는?',
+     'options': ['기록 미비', '급여기준 초과', '청구 지연', '환자 미납'], 'answer': 0,
+     'explanation': '기록 미비가 상위 사유였습니다.',
+     'sourceQuote': '삭감 사유 코드 상위는 기록 미비였다.'},
+    {'type': 'scenario', 'angle': '실무 상황 판단', 'question': '새각도8 — 상황: 퇴원 지연이 반복된다. 원문 기준 다음 주 과제는?',
+     'options': ['퇴원 프로세스 개선안', '병상 증설', '외래 확대', '비급여 인상'], 'answer': 0,
+     'explanation': '원문의 다음 주 과제에 퇴원 프로세스 개선안이 있습니다.',
+     'sourceQuote': '다음 주 과제: 삭감 상위 항목 원인 분석, 퇴원 프로세스 개선안, 비급여 가격 재점검.'}
+]
+
 results = []
+captured = []          # Gemini 로 요청된 프롬프트/스키마
+category_id = {'value': ''}
 
 
 def check(name, cond, extra=''):
@@ -66,6 +159,38 @@ def check(name, cond, extra=''):
 
 def state(pg):
     return pg.evaluate('window.HMS ? window.HMS.getState() : null')
+
+
+def prompt_of(body):
+    try:
+        payload = json.loads(body or '{}')
+    except Exception:
+        return '', {}
+    prompt = ''
+    for c in payload.get('contents', []):
+        for part in c.get('parts', []):
+            prompt += part.get('text', '')
+    return prompt, payload.get('generationConfig', {})
+
+
+def gen_response(prompt):
+    if '두 번째 메모' in prompt:
+        resp = json.loads(json.dumps(GEN_EXISTING))
+        m = re.search(r'id: (deck-[A-Za-z0-9_\-]+)', prompt)
+        resp['categoryId'] = m.group(1) if m else category_id['value']
+        return resp
+    return json.loads(json.dumps(GEN_NEW))
+
+
+def variant_response(prompt):
+    m = re.search(r'\(id: (deck-[A-Za-z0-9_\-]+)\)', prompt)
+    cid = m.group(1) if m else category_id['value']
+    items = []
+    for v in VARIANTS:
+        x = dict(v)
+        x['categoryId'] = cid
+        items.append(x)
+    return {'items': items}
 
 
 def main():
@@ -85,7 +210,6 @@ def main():
         pg.on('pageerror', lambda e: page_errors.append(str(e)))
         pg.on('requestfailed', lambda r: failed_requests.append(r.url + ' :: ' + str(r.failure)))
 
-        # Gemini 모킹 (실제 키 없이 AI 생성 흐름 검증)
         def handle_gemini(route):
             req = route.request
             headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
@@ -93,7 +217,12 @@ def main():
                 route.fulfill(status=204, headers=headers)
                 return
             if 'generateContent' in req.url:
-                body = {'candidates': [{'content': {'parts': [{'text': json.dumps(MOCK_GEN, ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
+                time.sleep(0.4)  # 생성 대기 화면을 확인할 수 있게 약간 지연
+                prompt, cfg = prompt_of(req.post_data)
+                captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
+                body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
+                    variant_response(prompt) if '[내 지식 노트]' in prompt else gen_response(prompt),
+                    ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
                 route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
             else:
                 route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
@@ -102,170 +231,242 @@ def main():
 
         print('URL:', BASE_URL)
         pg.goto(BASE_URL, wait_until='networkidle', timeout=60000)
-        pg.wait_for_timeout(500)
+        pg.wait_for_timeout(600)
 
-        # ---------- 1. 홈 ----------
+        # ---------- 1. 앱 이름 / 첫 실행 빈 상태 ----------
         check('페이지 타이틀', pg.title() == '병원경영스터디', pg.title())
         check('홈 h1', pg.inner_text('h1') == '병원경영스터디')
+        check('apple 앱 이름', pg.evaluate("document.querySelector('meta[name=\"apple-mobile-web-app-title\"]').content") == '병원경영스터디')
         st = state(pg)
         check('앱 상태 노출', st is not None, st)
-        check('샘플 주제 3개 로드', st and st['decks'] == 3, st and st['decks'])
-        check('복습 대기 항목 존재', st and st['due'] > 0, st and st['due'])
-        check('교차학습 CTA', pg.locator('[data-act="start-mixed"]').count() == 1)
-        check('탭 4개', pg.locator('.tab').count() == 4, pg.locator('.tab').count())
+        check('첫 실행 빈 상태(주제 0)', st and st['decks'] == 0, st and st['decks'])
+        check('빈 상태 CTA', '내 첫 업무 메모 추가하기' in pg.inner_text('.screen'))
+        check('샘플 주제 노출 없음', '병원 손익' not in pg.inner_text('.screen') and '의료법' not in pg.inner_text('.screen'))
+        check('샘플 메모 칩 없음', pg.locator('[data-act="fill-memo"]').count() == 0)
         overflow = pg.evaluate('document.documentElement.scrollWidth - window.innerWidth')
         check('가로 오버플로 없음', overflow <= 1, overflow)
-        pg.screenshot(path=os.path.join(OUT_DIR, 'live_home.png'))
-        check('홈 스크린샷 저장', os.path.exists(os.path.join(OUT_DIR, 'live_home.png')))
 
-        # ---------- 2. 교차학습 세션 (유형 혼합) ----------
-        pg.click('[data-act="start-mixed"]')
-        pg.wait_for_timeout(300)
-        st = state(pg)
-        check('세션 시작', st and st['session'] and st['view'] == 'study', st and st['session'])
-        session_total = st['session']['total'] if st and st['session'] else 0
-
-        types_seen = []
-        screenshot_study = False
-        for _ in range(session_total + 2):
-            if pg.locator('h2', has_text='학습 완료').count():
-                break
-            pill = pg.inner_text('.qtype')
-            types_seen.append(pill)
-            if '플래시카드' in pill:
-                pg.click('.flip')
-                pg.wait_for_timeout(750)
-                cls = pg.get_attribute('.flip', 'class') or ''
-                check('플래시카드 뒤집기', 'flipped' in cls)
-                if not screenshot_study:
-                    pg.screenshot(path=os.path.join(OUT_DIR, 'live_study.png'))
-                    screenshot_study = True
-                pg.click('[data-act="rate"][data-rating="easy"]')
-            elif '빈칸' in pill:
-                blank = pg.locator('.blank').first
-                blank.click()
-                check('빈칸 키워드 공개', 'shown' in (blank.get_attribute('class') or ''))
-                if not screenshot_study:
-                    pg.screenshot(path=os.path.join(OUT_DIR, 'live_study.png'))
-                    screenshot_study = True
-                pg.click('[data-act="rate"][data-rating="hard"]')
-            else:
-                pg.click('.opt')
-                pg.wait_for_timeout(100)
-                check('퀴즈 정답/해설 표시', pg.locator('.explain').count() == 1)
-                if not screenshot_study:
-                    pg.screenshot(path=os.path.join(OUT_DIR, 'live_study.png'))
-                    screenshot_study = True
-                pg.click('[data-act="next-item"]')
-            pg.wait_for_timeout(130)
-
-        check('교차학습 유형 3종 이상', len(set(types_seen)) >= 3, sorted(set(types_seen)))
-        check('O/X·4지선다 포함', any('O/X' in t for t in types_seen) and any('4지선다' in t for t in types_seen), sorted(set(types_seen)))
-        check('학습 완료 화면', pg.locator('h2', has_text='학습 완료').count() == 1)
-        st = state(pg)
-        check('오늘 복습 수 기록', st and st['todayDone'] >= 10, st and st['todayDone'])
-        check('스터디 스크린샷 저장', os.path.exists(os.path.join(OUT_DIR, 'live_study.png')))
-
-        # ---------- 3. 홈 복귀 & 진행률 ----------
-        pg.click('[data-act="nav-home"]')
-        pg.wait_for_timeout(300)
-        check('홈 복귀', pg.inner_text('h1') == '병원경영스터디')
-        hero = pg.inner_text('.hero')
-        check('오늘 진행률 반영', '0/0' not in hero and '%' in hero)
-
-        # ---------- 4. 자료함 & 주제 상세 ----------
-        pg.click('.tab[data-view="library"]')
-        pg.wait_for_timeout(300)
-        check('자료함 h1', pg.inner_text('h1') == '자료함')
-        check('주제 행 3개', pg.locator('.deck').count() >= 3, pg.locator('.deck').count())
-        pg.locator('.deck').first.click()
-        pg.wait_for_timeout(300)
-        check('주제 상세 진입', '병원 손익' in pg.inner_text('h1'), pg.inner_text('h1'))
-        check('노트 마스킹', pg.locator('.note.mask').count() >= 1)
-        pg.locator('.note.mask .blank').first.click()
-        check('노트 빈칸 개별 공개', pg.locator('.note .blank.shown').count() >= 1)
-        pg.click('.seg button[data-seg="cards"]')
-        pg.wait_for_timeout(200)
-        check('카드 목록', pg.locator('.card-row').count() > 0, pg.locator('.card-row').count())
-        pg.click('.seg button[data-seg="quiz"]')
-        pg.wait_for_timeout(200)
-        check('퀴즈 목록', pg.locator('.quiz-row').count() > 0, pg.locator('.quiz-row').count())
-        check('시나리오 퀴즈 포함', '시나리오' in pg.inner_text('.screen'), pg.locator('.qtype.scenario').count())
-        pg.click('[data-act="start-deck-quiz"]')
-        pg.wait_for_timeout(300)
-        check('주제 퀴즈 모드 시작', '퀴즈' in pg.inner_text('.appbar'))
-        pg.click('.opt')
-        pg.wait_for_timeout(120)
-        check('주제 퀴즈 피드백', pg.locator('.explain').count() == 1)
-        pg.click('[data-act="exit-session"]')
-        pg.wait_for_timeout(250)
-        check('세션 종료 후 주제로 복귀', '병원 손익' in pg.inner_text('h1'))
-
-        # ---------- 5. 설정: API 키 저장 / 연결 테스트 ----------
-        pg.click('[data-act="deck-back"]')
-        pg.wait_for_timeout(250)
-        check('주제에서 자료함으로 복귀', pg.inner_text('h1') == '자료함')
-        pg.click('.tab[data-view="home"]')
-        pg.wait_for_timeout(200)
+        # ---------- 2. 설정: API 키 저장 / 연결 테스트 ----------
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
+        check('버전 표시 1.2.0', '1.2.0' in pg.inner_text('.screen'))
+        check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(350)
         st = state(pg)
         check('API 키 저장', st and st['hasKey'] is True)
         check('키는 localStorage에만', pg.evaluate("localStorage.getItem('hms.gemini.key')") == TEST_KEY)
-        check('키 마스킹 표시', '••••' in pg.inner_text('.key-state'), pg.inner_text('.key-state'))
         pg.click('[data-act="test-key"]')
         pg.wait_for_timeout(700)
         check('연결 테스트 성공(모킹)', '연결됐어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
 
-        # ---------- 6. 자료 추가 → AI 생성 → 미리보기 수정 → 저장 ----------
+        # ---------- 3. 첫 메모 → 새 카테고리 정리 ----------
         pg.click('[data-act="nav-home"]')
         pg.wait_for_timeout(250)
         pg.click('.tab[data-view="add"]')
         pg.wait_for_timeout(250)
         check('자료 추가 화면', pg.inner_text('h1') == '자료 추가')
-        pg.click('[data-act="fill-memo"][data-memo="memo-ops"]')
-        pg.wait_for_timeout(250)
-        text_len = pg.eval_on_selector('#addText', 'el => el.value.length')
-        check('샘플 메모 채움', text_len > 300, text_len)
+        pg.fill('#addText', MEMO_1)
+        pg.wait_for_timeout(150)
         check('AI 생성 버튼 활성', pg.is_enabled('[data-act="extract"]'))
         pg.click('[data-act="extract"]')
         pg.wait_for_selector('.preview', timeout=15000)
-        summary = pg.inner_text('.sum')
         check('미리보기 생성', pg.locator('.preview').count() == 1)
-        check('미리보기 요약(노트/카드/퀴즈)', '2' in summary and '5' in summary and '4' in summary, summary.replace('\n', ' '))
+        check('미리보기 3개 그룹', pg.locator('.prev-group').count() == 3, pg.locator('.prev-group').count())
+        check('카테고리 선택 UI', pg.locator('#targetSel').count() == 1)
+        check('새 카테고리 추천', '새 카테고리로 만들기' in pg.eval_on_selector('#targetSel', 'el => el.options[el.selectedIndex].textContent'))
+        check('미리보기에 근거 입력', pg.locator('[data-p^="cards.0.sourceQuote"]').count() == 1 and pg.locator('[data-p^="quizzes.0.sourceQuote"]').count() == 1)
         check('미리보기에 시나리오 유형', pg.locator('.qtype.scenario').count() >= 1)
-        pg.fill('#prevTitle', MOCK_TITLE)
-        pg.fill('[data-p="cards.0.front"]', MOCK_TITLE + ' 카드 수정')
+
+        prompt = captured[-1]['prompt']
+        schema = captured[-1]['schema'] or {}
+        check('프롬프트: 엄격한 근거 제한', '원문에 없는 외부 지식' in prompt and '추측' in prompt)
+        check('프롬프트: sourceQuote 규칙', 'sourceQuote' in prompt and '글자 그대로' in prompt)
+        check('프롬프트: 기존 카테고리 목록 포함', '[기존 카테고리]' in prompt)
+        check('프롬프트: 원문 포함', '11월 4주 주간 운영회의 메모' in prompt and '삭감률이 2.1%' in prompt)
+        check('스키마: 카드 sourceQuote 필수', 'sourceQuote' in json.dumps(schema.get('properties', {}).get('cards', {}), ensure_ascii=False)
+              and 'sourceQuote' in (schema.get('properties', {}).get('cards', {}).get('items', {}).get('required', [])))
+        check('스키마: 퀴즈 sourceQuote 필수', 'sourceQuote' in (schema.get('properties', {}).get('quizzes', {}).get('items', {}).get('required', [])))
+        check('스키마: 카테고리 배정 필드', 'categoryMode' in schema.get('properties', {}) and 'categoryId' in schema.get('properties', {}))
+
+        pg.fill('#prevTitle', CAT1)
+        pg.fill('#prevMemoTitle', '11월 4주 운영회의')
         pg.click('[data-act="save-preview"]')
-        pg.wait_for_timeout(500)
-        check('저장 후 주제 화면', pg.inner_text('h1') == MOCK_TITLE, pg.inner_text('h1'))
+        pg.wait_for_timeout(600)
         st = state(pg)
-        check('주제 4개로 증가', st and st['decks'] == 4, st and st['decks'])
+        check('새 카테고리 저장', st and st['decks'] == 1, st and st['decks'])
+        check('메모 1건 축적', st and st['memos'] == 1, st and st['memos'])
+        check('저장 후 카테고리 화면', pg.inner_text('h1') == CAT1, pg.inner_text('h1'))
+        category_id['value'] = pg.evaluate("JSON.parse(localStorage.getItem('hms.db.v1')).decks[0].id")
+        check('카테고리 id 확보', category_id['value'].startswith('deck-'), category_id['value'])
+        check('노트에 내 메모 근거', '내 메모 근거' in pg.inner_text('.screen'))
+        pg.screenshot(path=os.path.join(OUT_DIR, 'live_home.png'))
+
+        # ---------- 4. 두 번째 메모 → 기존 카테고리에 누적 ----------
         pg.click('[data-act="deck-back"]')
         pg.wait_for_timeout(250)
-        pg.click('.tab[data-view="library"]')
-        pg.wait_for_timeout(300)
-        check('자료함에 새 주제', MOCK_TITLE in pg.inner_text('.screen'), MOCK_TITLE)
-        pg.locator('.deck', has_text=MOCK_TITLE).click()
-        pg.wait_for_timeout(300)
-        pg.click('.seg button[data-seg="cards"]')
+        pg.click('.tab[data-view="add"]')
+        pg.wait_for_timeout(250)
+        pg.fill('#addText', MEMO_2)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.preview', timeout=15000)
+        sel_text = pg.eval_on_selector('#targetSel', 'el => el.options[el.selectedIndex].textContent')
+        check('기존 카테고리 추천 표시', CAT1 in sel_text, sel_text)
+        check('누적 안내 문구', '번째로 쌓입니다' in pg.inner_text('.screen'))
+        check('프롬프트에 기존 카테고리 정보', category_id['value'] in captured[-1]['prompt'] and CAT1 in captured[-1]['prompt'])
+        pg.click('[data-act="save-preview"]')
+        pg.wait_for_timeout(600)
+        st = state(pg)
+        check('카테고리 수 유지', st and st['decks'] == 1, st and st['decks'])
+        check('메모 2건 누적', st and st['memos'] == 2, st and st['memos'])
+        check('누적 후에도 같은 화면', pg.inner_text('h1') == CAT1)
+
+        # ---------- 5. 축적 자료 열람 / 수정 / 삭제 ----------
+        pg.click('[data-act="seg"][data-seg="memos"]')
         pg.wait_for_timeout(200)
-        check('미리보기 수정 반영', '카드 수정' in pg.inner_text('.screen'))
+        check('메모 탭: 원문 2건', pg.locator('.memo-card').count() == 2, pg.locator('.memo-card').count())
+        check('메모 탭: 원문 내용 표시', '재활치료 삭감률은 3.4%' in pg.inner_text('.screen'))
+        pg.locator('[data-act="edit"][data-kind="memo"]').first.click()
+        pg.wait_for_timeout(250)
+        check('메모 편집 모달', pg.locator('.dialog').count() == 1)
+        pg.fill('#edText', MEMO_1 + '\n' + EDIT_LINE)
+        pg.click('[data-act="edit-save"]')
+        pg.wait_for_timeout(400)
+        check('메모 수정 반영', EDIT_LINE in pg.inner_text('.screen'))
+        check('수정 토스트', '수정했어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
+
+        pg.click('[data-act="seg"][data-seg="notes"]')
+        pg.wait_for_timeout(200)
+        pg.locator('[data-act="edit"][data-kind="note"]').first.click()
+        pg.wait_for_timeout(250)
+        pg.fill('#edTitle', EDIT_NOTE_TITLE)
+        pg.click('[data-act="edit-save"]')
+        pg.wait_for_timeout(400)
+        check('노트 수정 반영', EDIT_NOTE_TITLE in pg.inner_text('.screen'))
+
+        pg.click('[data-act="seg"][data-seg="cards"]')
+        pg.wait_for_timeout(200)
+        pg.locator('[data-act="edit"][data-kind="card"]').first.click()
+        pg.wait_for_timeout(250)
+        pg.fill('#edFront', '수정된 카드 질문')
+        pg.click('[data-act="edit-save"]')
+        pg.wait_for_timeout(400)
+        check('카드 수정 반영', '수정된 카드 질문' in pg.inner_text('.screen'))
+
+        pg.click('[data-act="seg"][data-seg="quiz"]')
+        pg.wait_for_timeout(200)
+        quiz_before = state(pg)['quizzes']
+        pg.locator('[data-act="edit"][data-kind="quiz"]').first.click()
+        pg.wait_for_timeout(250)
+        pg.fill('#edQ', '수정된 퀴즈 질문입니다')
+        pg.click('[data-act="edit-save"]')
+        pg.wait_for_timeout(400)
+        check('퀴즈 수정 반영', '수정된 퀴즈 질문입니다' in pg.inner_text('.screen'))
+
+        pg.locator('[data-act="edit"][data-kind="quiz"]').first.click()
+        pg.wait_for_timeout(250)
+        pg.click('[data-act="edit-del"]')
+        pg.wait_for_timeout(250)
+        check('삭제 확인 대화상자', pg.locator('.dialog').count() == 1)
+        pg.click('[data-act="dialog-ok"]')
+        pg.wait_for_timeout(500)
+        check('퀴즈 삭제', state(pg)['quizzes'] == quiz_before - 1, (quiz_before, state(pg)['quizzes']))
+
+        # 새로고침해도 수정 내용 유지
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(700)
+        pg.click('.tab[data-view="library"]')
+        pg.wait_for_timeout(250)
+        pg.locator('.deck').first.click()
+        pg.wait_for_timeout(300)
+        pg.click('[data-act="seg"][data-seg="memos"]')
+        pg.wait_for_timeout(200)
+        check('수정 내용 영구 저장', EDIT_LINE in pg.inner_text('.screen'))
+        pg.click('[data-act="seg"][data-seg="notes"]')
+        pg.wait_for_timeout(200)
+        check('노트 수정 영구 저장', EDIT_NOTE_TITLE in pg.inner_text('.screen'))
+
+        # ---------- 6. 새 각도로 출제 (수정 내용 반영) ----------
         pg.click('[data-act="deck-back"]')
+        pg.wait_for_timeout(250)
+        pg.click('.tab[data-view="home"]')
+        pg.wait_for_timeout(250)
+        check('홈 도구 버튼', pg.locator('[data-act="variant-all"]').count() == 1 and pg.locator('[data-act="start-types"]').count() == 1)
+        pg.click('[data-act="variant-all"]')
+        pg.wait_for_timeout(250)
+        check('출제 진행 화면', pg.locator('.steps').count() == 1 or state(pg)['view'] in ('gen', 'study'), state(pg)['view'])
+        pg.wait_for_selector('.qtype', timeout=15000)
+        st = state(pg)
+        check('변형 세션 시작', st and st['session'] and st['session']['mode'] == 'variant', st and st['session'])
+        check('변형 문제 8개', st and st['session']['total'] == 8, st and st['session'])
+        vprompt = captured[-1]['prompt']
+        check('변형 프롬프트: 내 지식 노트', '[내 지식 노트]' in vprompt and CAT1 in vprompt)
+        check('변형 프롬프트: 이미 낸 문제 회피', '[이미 낸 문제' in vprompt)
+        check('변형 프롬프트: 4유형 지정', all(t in vprompt for t in ['"ox"', '"mc"', '"blank"', '"scenario"']))
+        check('변형 프롬프트: 엄격한 근거', '원문에 없는 외부 지식' in vprompt and 'sourceQuote' in vprompt)
+        check('수정한 메모가 출제에 반영', EDIT_LINE in vprompt)
+        check('수정한 노트가 출제에 반영', EDIT_NOTE_TITLE in vprompt)
+        vschema = captured[-1]['schema'] or {}
+        check('변형 스키마: sourceQuote 필수', 'sourceQuote' in (vschema.get('properties', {}).get('items', {}).get('items', {}).get('required', [])))
+        check('변형 스키마: 유형 enum', 'blank' in json.dumps(vschema, ensure_ascii=False))
+
+        types_seen = []
+        screenshot_study = False
+        saw_src = False
+        for _ in range(12):
+            if pg.locator('h2', has_text='학습 완료').count():
+                break
+            pill = pg.inner_text('.quiz-head .qtype')
+            types_seen.append(pill)
+            pg.click('.opt')
+            pg.wait_for_timeout(120)
+            if not saw_src:
+                saw_src = pg.locator('.explain .src').count() == 1 and '내 메모 근거' in pg.inner_text('.explain')
+                if not screenshot_study:
+                    pg.screenshot(path=os.path.join(OUT_DIR, 'live_study.png'))
+                    screenshot_study = True
+            pg.click('[data-act="next-item"]')
+            pg.wait_for_timeout(120)
+        check('변형 세션 4유형 혼합', len(set(types_seen)) == 4, sorted(set(types_seen)))
+        check('O/X·4지선다·빈칸·시나리오', all(any(t in s for s in types_seen) for t in ['O/X', '4지선다', '빈칸', '시나리오']), sorted(set(types_seen)))
+        check('풀이 화면 내 메모 근거 표시', saw_src)
+        check('학습 완료 화면', pg.locator('h2', has_text='학습 완료').count() == 1)
+        st = state(pg)
+        check('변형 문제 저장', st and st['variants'] == 8, st and st['variants'])
+        check('스터디 스크린샷 저장', os.path.exists(os.path.join(OUT_DIR, 'live_study.png')))
+
+        # ---------- 7. 유형 섞기 / 플래시카드 근거 ----------
+        pg.click('[data-act="nav-home"]')
+        pg.wait_for_timeout(300)
+        pg.click('[data-act="start-types"]')
+        pg.wait_for_timeout(300)
+        st = state(pg)
+        check('유형 섞기 세션', st and st['session'] and st['session']['title'] == '유형 섞기', st and st['session'])
+        pg.click('[data-act="exit-session"]')
+        pg.wait_for_timeout(300)
+        pg.click('[data-act="start-all-cards"]')
+        pg.wait_for_timeout(300)
+        check('카드 세션 시작', state(pg)['session'] is not None)
+        pg.click('.flip')
+        pg.wait_for_timeout(750)
+        check('카드 뒤집기', 'flipped' in (pg.get_attribute('.flip', 'class') or ''))
+        check('카드 답에 내 메모 근거', pg.locator('.face.back .src').count() >= 1)
+        pg.click('[data-act="exit-session"]')
         pg.wait_for_timeout(250)
 
-        # ---------- 7. 통계 ----------
+        # ---------- 8. 자료함 / 통계 / 백업 ----------
+        pg.click('.tab[data-view="library"]')
+        pg.wait_for_timeout(300)
+        check('자료함 h1', pg.inner_text('h1') == '자료함')
+        check('자료함 카테고리 1개', pg.locator('.deck').count() == 1, pg.locator('.deck').count())
         pg.click('.tab[data-view="stats"]')
         pg.wait_for_timeout(300)
         check('통계 화면', pg.inner_text('h1') == '학습 통계')
         check('7일 차트', pg.locator('.chart .col').count() == 7, pg.locator('.chart .col').count())
-        check('주제별 숙련도', pg.locator('.deck').count() >= 4, pg.locator('.deck').count())
 
-        # ---------- 8. JSON 내보내기 / 가져오기 ----------
         pg.click('.tab[data-view="home"]')
         pg.wait_for_timeout(200)
         pg.click('[data-act="nav"][data-view="settings"]')
@@ -277,28 +478,39 @@ def main():
         download.save_as(export_path)
         exported = json.load(open(export_path, encoding='utf-8'))
         check('백업 파일 생성', os.path.getsize(export_path) > 1000, os.path.getsize(export_path))
-        check('백업에 주제 4개', len(exported['data']['decks']) == 4, len(exported['data']['decks']))
+        check('백업 스키마 v2', exported.get('version') == 2, exported.get('version'))
+        check('백업에 메모 포함', len(exported['data']['decks'][0].get('memos', [])) == 2)
         check('백업에 API 키 없음', TEST_KEY not in json.dumps(exported) and 'gemini.key' not in json.dumps(exported))
 
         with pg.expect_file_chooser() as fc_info:
             pg.click('[data-act="import-data"]')
         fc_info.value.set_files(export_path)
-        pg.wait_for_timeout(500)
+        pg.wait_for_timeout(400)
         check('가져오기 확인 대화상자', pg.locator('.dialog').count() == 1)
         pg.click('[data-act="dialog-ok"]')
         pg.wait_for_timeout(600)
         check('가져오기 완료', '복원했어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
-        st = state(pg)
-        check('복원 후 주제 4개 유지', st and st['decks'] == 4, st and st['decks'])
+        check('복원 후 카테고리 유지', state(pg)['decks'] == 1)
 
         # ---------- 9. PWA ----------
         manifest_status = pg.evaluate("fetch('./manifest.webmanifest').then(r => r.status)")
         check('manifest 200', manifest_status == 200, manifest_status)
         manifest = pg.evaluate("fetch('./manifest.webmanifest').then(r => r.json())")
-        check('manifest 이름/start_url', manifest.get('name') == '병원경영스터디' and manifest.get('start_url') == './', manifest.get('start_url'))
-        check('manifest 아이콘', len(manifest.get('icons', [])) >= 3, len(manifest.get('icons', [])))
-        icon_status = pg.evaluate("Promise.all(['./icons/icon-192.png','./icons/icon-512.png','./icons/icon.svg'].map(u => fetch(u).then(r => r.status)))")
-        check('아이콘 로드', all(s == 200 for s in icon_status), icon_status)
+        check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
+        check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
+        sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.2.0' in sw_text)
+        check('샘플 스크립트 제거', 'samples.js' not in sw_text)
+        try:
+            urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
+            samples_status = 200
+        except urllib.error.HTTPError as e:
+            samples_status = e.code
+        except Exception as e:
+            samples_status = str(e)
+        check('samples.js 404', samples_status == 404, samples_status)
+        asset_status = pg.evaluate("Promise.all(['./index.html','./assets/app.js','./assets/style.css','./sw.js','./manifest.webmanifest'].map(u => fetch(u).then(r => r.status)))")
+        check('주요 파일 200', all(s == 200 for s in asset_status), asset_status)
         try:
             pg.wait_for_function("navigator.serviceWorker && navigator.serviceWorker.controller !== null", timeout=20000)
             sw_ok = True
@@ -306,9 +518,8 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시', any('hms-' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.2.0', any('hms-v1.2.0' in c for c in caches), caches)
 
-        # 오프라인 재로드
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
         try:
@@ -326,6 +537,65 @@ def main():
         check('페이지 예외 0건', len(page_errors) == 0, page_errors[:5])
         real_failures = [u for u in failures_before_offline if 'net::ERR_INTERNET_DISCONNECTED' not in u]
         check('실패 요청 0건', len(real_failures) == 0, real_failures[:5])
+
+        # ---------- 11. v1 마이그레이션 ----------
+        legacy = {
+            'version': 1,
+            'decks': [
+                {'id': 'deck-pnl', 'title': '병원 손익·수가 구조', 'source': 'sample', 'color': 0,
+                 'notes': [{'id': 'pnl-n1', 'title': '손익 구조의 기본', 'lines': ['샘플 {{수익}}']}],
+                 'cards': [{'id': 'pnl-c1', 'front': '샘플 카드', 'back': '샘플 답'},
+                           {'id': 'c-user01', 'front': '내가 추가한 카드', 'back': '내 답'}],
+                 'quizzes': [{'id': 'pnl-q1', 'type': 'ox', 'q': '샘플 문제', 'options': ['O', 'X'], 'answer': 0}]},
+                {'id': 'deck-law', 'title': '의료법·병원 마케팅 규제', 'source': 'sample', 'color': 1,
+                 'notes': [], 'cards': [{'id': 'law-c1', 'front': 'x', 'back': 'y'}], 'quizzes': []},
+                {'id': 'deck-mine', 'title': '내가 만든 주제', 'source': 'ai', 'color': 2,
+                 'notes': [{'id': 'n-aaa', 'title': '내 노트', 'lines': ['내용 {{키워드}}']}],
+                 'cards': [], 'quizzes': []}
+            ],
+            'srs': {'c:deck-pnl:pnl-c1': {'due': '2026-01-01', 'interval': 0, 'reps': 0, 'ok': 0, 'ng': 0, 'last': None}},
+            'log': [], 'daily': {}
+        }
+        sample_only = {
+            'version': 1,
+            'decks': [
+                {'id': 'deck-pnl', 'title': '병원 손익·수가 구조', 'source': 'sample', 'color': 0,
+                 'notes': [{'id': 'pnl-n1', 'title': '손익 구조의 기본', 'lines': ['샘플 {{수익}}']}],
+                 'cards': [{'id': 'pnl-c1', 'front': '샘플 카드', 'back': '샘플 답'}],
+                 'quizzes': [{'id': 'pnl-q1', 'type': 'ox', 'q': '샘플 문제', 'options': ['O', 'X'], 'answer': 0}]},
+                {'id': 'deck-law', 'title': '의료법·병원 마케팅 규제', 'source': 'sample', 'color': 1,
+                 'notes': [], 'cards': [{'id': 'law-c1', 'front': 'x', 'back': 'y'}], 'quizzes': []}
+            ],
+            'srs': {}, 'log': [], 'daily': {}
+        }
+        for label, payload, expected_decks in [
+            ('사용자 자료 있는 백업', legacy, 2),
+            ('샘플만 있는 백업', sample_only, 0),
+        ]:
+            c2 = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, has_touch=True, locale='ko-KR')
+            p2 = c2.new_page()
+            p2.route('**/generativelanguage.googleapis.com/**', handle_gemini)
+            p2.goto(BASE_URL, wait_until='networkidle', timeout=60000)
+            p2.evaluate("(v) => localStorage.setItem('hms.db.v1', v)", json.dumps(payload))
+            p2.reload(wait_until='networkidle')
+            p2.wait_for_timeout(700)
+            s2 = p2.evaluate('window.HMS.getState()')
+            check('마이그레이션[' + label + '] 주제 수', s2['decks'] == expected_decks, (s2['decks'], expected_decks))
+            check('마이그레이션[' + label + '] 스키마 v2', p2.evaluate("JSON.parse(localStorage.getItem('hms.db.v1')).version") == 2)
+            if expected_decks == 2:
+                screen = p2.inner_text('.screen')
+                check('마이그레이션: 사용자 주제 보존', '내가 만든 주제' in screen)
+                check('마이그레이션: 샘플 주제 제거', '의료법' not in screen and '샘플 카드' not in screen)
+                p2.click('.tab[data-view="library"]')
+                p2.wait_for_timeout(250)
+                p2.locator('.deck').first.click()
+                p2.wait_for_timeout(300)
+                p2.click('[data-act="seg"][data-seg="cards"]')
+                p2.wait_for_timeout(200)
+                check('마이그레이션: 샘플에 덧붙인 내 카드 보존', '내가 추가한 카드' in p2.inner_text('.screen'))
+            else:
+                check('마이그레이션: 샘플만 있으면 빈 상태', '내 첫 업무 메모 추가하기' in p2.inner_text('.screen'))
+            c2.close()
 
         browser.close()
 
