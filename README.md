@@ -136,14 +136,14 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSch
   확인 화면 수정 → **저장 시 추가 호출 0**, 카드·퀴즈 미생성, 원문·요약·핵심 포인트 저장
 - 두 번째 메모가 기존 카테고리로 분류되어 같은 카테고리에 누적
 - [AI 없이 그대로 저장]: 호출 0, 원문 메모만 저장
-- 지식 허브: 노트 수 · 목록 · 검색 · 결과 없음 안내 · 노트 수정(요약·핵심 포인트) · 카테고리 이동
+- 지식 허브: 노트 수 · 노트/원문 메모 목록 · 검색(노트·메모) · 결과 없음 안내 · 노트 수정(요약·핵심 포인트) · 카테고리 이동
 - 전체 지식 복습: 6~8문항 · `noteId`/`sourceQuote` 연결 · 4유형 · 세션 풀이 · 학습 완료 · 오늘 기록
 - 카테고리 복습: 해당 카테고리 노트만으로 출제
 - 키 없음/차단 모드: 로컬 문제로 복습, AI 호출 0건
 - `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 22초 타임아웃 안내 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**2026-11-30 라이브 검증: 166 / 166 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `c3bf7a5`). 로컬 서버에서도 같은 166개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다.
+**2026-11-30 라이브 검증: 168 / 168 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `d73dceb`). 로컬 서버에서도 같은 168개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다.
 
 검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
