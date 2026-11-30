@@ -1,6 +1,17 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v2.2.0 (병원 막 메모 AI 매칭 · 신규 병원 자동 추가 · 히스토리 구조화)
+   - 병원 탭 상단 [+ 히스토리 추가](앱바 + · 본문 버튼)에서 병원을 미리 정하지 않고 막 적은 메모를 그대로 붙여넣습니다.
+   - [AI로 정리해 보기]는 AI 호출 1번으로 ① 등록된 병원 목록(hospitals)과 비교해 가장 맞는 기존 병원(matchedHospitalId)을 찾거나
+     목록에 없으면 신규 병원(isNewHospital · suggestedHospitalName · suggestedHospitalRegion · suggestedHospitalNote)으로 제안하고
+     ② 메모를 날짜(date)·구분(kind)·제목(title)·구조화 요약(summary)·핵심 포인트(keyPoints[])로 정리합니다.
+   - 확인 화면에서 병원 검색·선택(기존) 또는 새 병원명 입력(신규), 날짜·구분·제목·요약·핵심 포인트를 직접 고칠 수 있고,
+     [병원 히스토리에 저장]은 추가 AI 호출 없이 (신규면 병원을 만든 뒤) 바로 저장하고 그 병원 상세로 이동합니다.
+   - AI 없이 [바로 저장]도 상단에서 기존 병원을 고르거나 새 병원명을 적어 바로 쌓을 수 있습니다.
+   - 22초 타임아웃 · thinkingBudget 0 · 503 우회는 기존 callGemini를 그대로 씁니다. 병원 상세 안에서 쓰던 기존 흐름과
+     바로 저장, 할 일 UI 없는 원칙, 보안 4종, 안드로이드 뒤로가기(새 화면 포함), 전체 지식 다운로드, 복습 문제 수 선택은 그대로입니다.
+
    v2.1.0 (복습 문제 수 선택)
    - 복습을 시작할 때 5·10·15·20문제 중에서 고를 수 있습니다. 홈 히어로와 카테고리 상세에 같은 칩 줄이 있고,
      마지막으로 고른 값은 settings(localStorage)에 기억해 다음에도 그 수로 시작합니다(기본 10문제).
@@ -70,7 +81,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '2.1.0';
+  var APP_VERSION = '2.2.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -609,6 +620,7 @@
       if (!hp.id) { hp.id = uid('hosp'); changed = true; }
       hp.name = String(hp.name).trim().slice(0, 60);
       hp.dept = String(hp.dept || '').slice(0, 40);
+      hp.region = String(hp.region || '').slice(0, 40);
       hp.contact = String(hp.contact || '').slice(0, 80);
       hp.memo = String(hp.memo || '').slice(0, 600);
       hp.tags = Array.isArray(hp.tags) ? hp.tags.map(function (t) { return String(t).trim(); }).filter(Boolean).slice(0, 8) : [];
@@ -869,6 +881,17 @@
   function blankHist() {
     return { date: today(), tag: '미팅', body: '' };
   }
+  /* v2.2.0 병원 막 메모 — 병원을 미리 정하지 않고 붙여넣은 메모를 AI가 병원과 함께 구조화합니다.
+     mode: 'auto'(AI가 찾음) | 'existing'(고른 병원) | 'new'(새 병원으로 추가) */
+  function blankHistAdd() {
+    return {
+      stage: 'form', step: 0, error: '',
+      memo: '', raw: '',
+      date: today(), tag: '미팅', title: '', summary: '', keyPoints: [],
+      mode: 'auto', hospId: '', newName: '', newRegion: '', newNote: '',
+      pick: false, search: '', aiMatched: false, aiNote: ''
+    };
+  }
   function blankAdd() {
     return {
       mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '',
@@ -889,6 +912,7 @@
     hist: blankHist(),
     histEdit: null,
     histAi: null,
+    histAdd: blankHistAdd(),
     seg: 'notes',
     mask: true,
     revealed: {},
@@ -931,6 +955,7 @@
       add: clone(ui.add), session: ui.session ? clone(ui.session) : null,
       gen: ui.gen ? clone(ui.gen) : null, edit: ui.edit ? clone(ui.edit) : null,
       histAi: ui.histAi ? clone(ui.histAi) : null, histEdit: ui.histEdit ? clone(ui.histEdit) : null,
+      histAdd: clone(ui.histAdd),
       hist: clone(ui.hist), hosSearch: ui.hosSearch, histTag: ui.histTag, histSearch: ui.histSearch,
       knowledgeSearch: ui.knowledgeSearch,
       modal: modalEl ? modalEl.innerHTML : ''
@@ -951,6 +976,7 @@
     ui.edit = s.edit || null;
     ui.histAi = s.histAi || null;
     ui.histEdit = s.histEdit || null;
+    ui.histAdd = s.histAdd || blankHistAdd();
     ui.hist = s.hist || blankHist();
     ui.hosSearch = s.hosSearch || '';
     ui.histTag = s.histTag || 'all';
@@ -987,7 +1013,7 @@
   /* 홈 루트로 되돌리고 히스토리를 여기서 다시 시작합니다. */
   function homeRoot() {
     ui.session = null; ui.gen = null; ui.deckId = null; ui.hosId = null; ui.edit = null;
-    ui.histAi = null; ui.histEdit = null; ui.view = 'home';
+    ui.histAi = null; ui.histEdit = null; ui.histAdd = blankHistAdd(); ui.view = 'home';
     if (modalEl) modalEl.innerHTML = '';
     initNav();
     render();
@@ -3685,6 +3711,7 @@
             seed();
             ui.view = 'home'; ui.session = null; ui.gen = null; ui.deckId = null; ui.add = blankAdd();
             ui.hosId = null; ui.histAi = null; ui.hist = blankHist(); ui.hosSearch = '';
+            ui.histAdd = blankHistAdd();
             homeRoot();
             toast('초기화했어요. 첫 메모를 넣어 보세요.');
           }
@@ -3752,6 +3779,47 @@
       case 'hist-edit-cancel': ui.histEdit = null; closeModal(); renderKeepScroll(); break;
       case 'hist-edit-del': deleteHistEntry(); break;
 
+      /* 병원 막 메모 — AI 병원 매칭 · 신규 병원 추가 (v2.2.0) */
+      case 'histadd-open': openHistAdd(el.getAttribute('data-hosp')); break;
+      case 'histadd-back': goBack(); break;
+      case 'histadd-tag': ui.histAdd.tag = el.getAttribute('data-tag'); renderKeepScroll(); break;
+      case 'histadd-pick-toggle': ui.histAdd.pick = !ui.histAdd.pick; renderKeepScroll(); break;
+      case 'histadd-pick': {
+        var pickId = el.getAttribute('data-hosp');
+        if (hospitalById(pickId)) {
+          ui.histAdd.mode = 'existing';
+          ui.histAdd.hospId = pickId;
+          ui.histAdd.pick = false;
+          ui.histAdd.search = '';
+          renderKeepScroll(); screenEl.scrollTop = 0;
+        }
+        break;
+      }
+      case 'histadd-new-mode': {
+        var nmEl = document.getElementById('haSearch');
+        var q = String((nmEl ? nmEl.value : ui.histAdd.search) || '').trim();
+        ui.histAdd.mode = 'new';
+        if (q) ui.histAdd.newName = q.slice(0, 60);
+        ui.histAdd.pick = false;
+        ui.histAdd.search = '';
+        renderKeepScroll();
+        break;
+      }
+      case 'histadd-new-from-search': {
+        var nsEl = document.getElementById('haSearch');
+        var nq = String((nsEl ? nsEl.value : ui.histAdd.search) || '').trim();
+        ui.histAdd.mode = 'new';
+        ui.histAdd.newName = nq.slice(0, 60);
+        ui.histAdd.pick = false;
+        ui.histAdd.search = '';
+        renderKeepScroll();
+        break;
+      }
+      case 'histadd-ai': runHistAddAI(); break;
+      case 'histadd-save': saveHistAddDirect(); break;
+      case 'histadd-confirm-save': saveHistAddConfirm(); break;
+      case 'histadd-cancel': goBack(); break;
+
       case 'dialog-cancel': case 'dialog-ok': break;
       default: break;
     }
@@ -3768,6 +3836,15 @@
     if (el.id === 'histSearch') { ui.histSearch = el.value; applyHistFilter(); return; }
     if (el.id === 'histBody') { ui.hist.body = el.value; return; }
     if (el.id === 'histDate') { ui.hist.date = el.value || today(); return; }
+    if (el.id === 'haSearch') { ui.histAdd.search = el.value; applyHistAddPick(); return; }
+    if (el.id === 'haMemo') { ui.histAdd.memo = el.value; return; }
+    if (el.id === 'haDate') { ui.histAdd.date = el.value || today(); return; }
+    if (el.id === 'haTitle') { ui.histAdd.title = el.value; return; }
+    if (el.id === 'haSummary') { ui.histAdd.summary = el.value; return; }
+    if (el.id === 'haPoints') { ui.histAdd.keyPoints = splitLines(el.value); return; }
+    if (el.id === 'haNewName') { ui.histAdd.newName = el.value; return; }
+    if (el.id === 'haNewRegion') { ui.histAdd.newRegion = el.value; return; }
+    if (el.id === 'haNewNote') { ui.histAdd.newNote = el.value; return; }
     if (el.id === 'histAiBody' && ui.histAi) { ui.histAi.body = el.value; return; }
     if (el.id === 'histAiDate' && ui.histAi) { ui.histAi.date = el.value || today(); return; }
 
@@ -4002,14 +4079,15 @@
     return { count: count, last: last };
   }
   function hospSearchText(hp) {
-    var parts = [hp.name, hp.dept, hp.contact, hp.memo].concat(hp.tags || []);
+    var parts = [hp.name, hp.dept, hp.region, hp.contact, hp.memo].concat(hp.tags || []);
     (hp.history || []).forEach(function (en) {
-      parts.push(en.tag, en.body);
+      parts.push(en.tag, en.title, en.body, en.summary, en.raw);
+      (en.keyPoints || []).forEach(function (p) { parts.push(p); });
     });
     return parts.filter(Boolean).join(' ').toLowerCase();
   }
   function histSearchText(en) {
-    var parts = [en.date, en.tag, en.body];
+    var parts = [en.date, en.tag, en.title, en.body, en.summary, en.raw].concat(en.keyPoints || []);
     return parts.filter(Boolean).join(' ').toLowerCase();
   }
   function getVal(id) {
@@ -4052,18 +4130,21 @@
       eyebrow: '클라이언트 병원',
       title: '병원 히스토리',
       sub: db.hospitals.length + '곳 · 기록 ' + histTotal() + '건',
-      actions: '<button class="iconbtn accent" data-act="hosp-new" aria-label="병원 추가">' + icon('plus', 20) + '</button>'
+      actions: '<button class="iconbtn accent" data-act="histadd-open" aria-label="히스토리 추가">' + icon('plus', 20) + '</button>'
     });
 
     h += '<div class="searchbar">' + icon('search', 17) +
       '<input class="search-input" id="hospSearch" type="search" autocomplete="off" placeholder="병원명 · 메모 · 태그 검색" value="' + esc(ui.hosSearch) + '">' +
       '<span class="cnt" id="hospCount">' + list.length + '</span></div>';
-    h += '<button class="btn primary" style="margin-top:10px" data-act="hosp-new">' + icon('plus', 17) + '병원 추가</button>';
+    /* v2.2.0 — 병원을 미리 정하지 않은 막 메모는 [히스토리 추가]로, 새 병원 등록은 [새 병원]으로 나눴습니다. */
+    h += '<div class="btn-row" style="margin-top:10px">' +
+      '<button class="btn primary" style="flex:1.35" data-act="histadd-open">' + icon('plus', 17) + '히스토리 추가</button>' +
+      '<button class="btn ghost" style="flex:1" data-act="hosp-new">' + icon('hospital', 17) + '새 병원</button></div>';
 
     if (!db.hospitals.length) {
       h += '<div class="empty" style="margin-top:14px"><div class="ic">' + icon('hospital', 20) + '</div><b>아직 등록한 병원이 없어요</b>' +
         '<span>담당하는 병원을 한 곳씩 등록하면, 방문·미팅·이슈·점검 기록이 병원별로 쌓입니다.</span></div>' +
-        '<p class="help" style="margin-top:12px">기록은 이 기기 브라우저에만 저장되고, 설정의 JSON 백업에 함께 담깁니다.</p>';
+        '<p class="help" style="margin-top:12px">병원을 몰라도 괜찮아요. [히스토리 추가]에 막 적은 메모를 붙여넣으면 AI가 병원을 찾아 주고, 없으면 새 병원으로 만들어 쌓습니다. 기록은 이 기기 브라우저에만 저장되고, 설정의 JSON 백업에 함께 담깁니다.</p>';
       return h;
     }
 
@@ -4132,7 +4213,8 @@
 
     h += '<div class="detail-hero">' +
       '<div class="row1"><div class="nm">' + esc(dispOrg(hp.name)) + '</div>' +
-        (hp.dept ? '<span class="tag ai">' + esc(hp.dept) + '</span>' : '<span class="tag">병원</span>') + '</div>' +
+        (hp.dept ? '<span class="tag ai">' + esc(hp.dept) + '</span>' : '<span class="tag">병원</span>') +
+        (hp.region ? '<span class="tag">' + esc(hp.region) + '</span>' : '') + '</div>' +
       '<div class="metrics" style="grid-template-columns:repeat(2,1fr)">' +
         '<div><div class="v">' + st.count + '</div><div class="l">기록</div></div>' +
         '<div><div class="v" style="font-size:13px">' + (st.last ? dateLabel(st.last) : '—') + '</div><div class="l">최근 기록</div></div>' +
@@ -4230,8 +4312,12 @@
         '<span class="hi-date">' + esc(en.date) + ' · ' + esc(dateLabel(en.date)) + '</span>' +
         '<button class="ed-link" data-act="hist-edit" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 수정">수정</button>' +
         '<button class="ed-link del" data-act="hist-del" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 삭제">' + icon('trash', 12) + '</button></div>' +
+      (en.title ? '<p class="hi-title">' + esc(dispText(en.title)) + '</p>' : '') +
       '<p class="hi-body">' + esc(dispText(en.body)) + '</p>' +
-      '<div class="hi-foot">' + (en.source === 'ai' ? icon('sparkles', 11) + ' AI 정리' : icon('check', 11) + ' 바로 저장') + '</div></article>';
+      ((en.keyPoints || []).length ? '<ul class="hi-points">' + en.keyPoints.map(function (p) { return '<li>' + esc(dispText(p)) + '</li>'; }).join('') + '</ul>' : '') +
+      (en.raw && String(en.raw).trim() && String(en.raw).trim() !== String(en.body || '').trim()
+        ? '<details class="orig" style="margin-top:9px"><summary>내가 적은 원문 보기</summary><pre>' + esc(en.raw) + '</pre></details>' : '') +
+      '<div class="hi-foot">' + (en.source === 'ai' ? icon('sparkles', 11) + ' AI 정리' : icon('check', 11) + ' 바로 저장') + (en.source === 'ai' && en.title ? ' · 병원 자동 매칭' : '') + '</div></article>';
     return h;
   }
 
@@ -4239,7 +4325,7 @@
   function openHospForm(id) {
     var pre = uiSnapshot();
     var hp = id ? hospitalById(id) : null;
-    var v = hp || { name: '', dept: '', contact: '', memo: '', tags: [] };
+    var v = hp || { name: '', dept: '', region: '', contact: '', memo: '', tags: [] };
     modalEl.innerHTML =
       '<div class="backdrop"><div class="dialog wide" role="dialog" aria-modal="true" aria-label="병원 정보">' +
         '<h3>' + (hp ? '병원 정보 수정' : '병원 추가') + '</h3>' +
@@ -4249,6 +4335,8 @@
         '<div class="field"><label for="hospDept">진료과 / 특성 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
           '<input class="input" id="hospDept" maxlength="40" list="deptList" placeholder="예: 정형외과 · 척추·관절" value="' + esc(v.dept) + '">' +
           '<datalist id="deptList">' + HOSP_DEPT_SUGGEST.map(function (d) { return '<option value="' + esc(d) + '"></option>'; }).join('') + '</datalist></div>' +
+        '<div class="field"><label for="hospRegion">지역 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
+          '<input class="input" id="hospRegion" maxlength="40" placeholder="예: 서울 강남, 경기 수원" value="' + esc(v.region || '') + '"></div>' +
         '<div class="field"><label for="hospContact">주요 담당자 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
           '<input class="input" id="hospContact" maxlength="80" placeholder="예: 김○○ 원장 / 010-0000-0000" value="' + esc(v.contact) + '"></div>' +
         '<div class="field"><label for="hospTags">태그 <span style="color:var(--slate-400);font-weight:600">(선택, 쉼표로 구분)</span></label>' +
@@ -4265,15 +4353,16 @@
     var name = getVal('hospName').trim();
     if (!name) { toast('병원명을 입력해 주세요.', true); return; }
     var dept = getVal('hospDept').trim().slice(0, 40);
+    var region = getVal('hospRegion').trim().slice(0, 40);
     var contact = getVal('hospContact').trim().slice(0, 80);
     var memo = getVal('hospMemo').trim().slice(0, 600);
     var tags = getVal('hospTags').split(',').map(function (t) { return t.trim(); }).filter(Boolean).slice(0, 8);
     var hp = id ? hospitalById(id) : null;
     if (hp) {
-      hp.name = name.slice(0, 60); hp.dept = dept; hp.contact = contact; hp.memo = memo; hp.tags = tags;
+      hp.name = name.slice(0, 60); hp.dept = dept; hp.region = region; hp.contact = contact; hp.memo = memo; hp.tags = tags;
       hp.updatedAt = nowIso();
     } else {
-      hp = { id: uid('hosp'), name: name.slice(0, 60), dept: dept, contact: contact, memo: memo, tags: tags, history: [], createdAt: nowIso(), updatedAt: nowIso() };
+      hp = { id: uid('hosp'), name: name.slice(0, 60), dept: dept, region: region, contact: contact, memo: memo, tags: tags, history: [], createdAt: nowIso(), updatedAt: nowIso() };
       db.hospitals.push(hp);
     }
     persist();
@@ -4307,7 +4396,14 @@
       id: uid('hist'),
       date: /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) ? data.date : today(),
       tag: HOSP_TAG_KEYS.indexOf(data.tag) >= 0 ? data.tag : '기타',
-      body: String(data.body || '').trim().slice(0, 4000),
+      /* v2.2.0: 제목·구조화 요약·핵심 포인트·원문을 함께 챍습니다. 구버전 기록은 title/keyPoints/raw가 비어 있어도 그대로 보입니다. */
+      title: String(data.title || '').trim().slice(0, 80),
+      summary: String(data.summary || '').trim().slice(0, 2000),
+      keyPoints: Array.isArray(data.keyPoints)
+        ? data.keyPoints.map(function (p) { return String(p || '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8)
+        : [],
+      raw: String(data.raw || '').trim().slice(0, 4000),
+      body: String(data.body || data.summary || '').trim().slice(0, 4000),
       source: data.source === 'ai' ? 'ai' : 'direct',
       createdAt: nowIso(), updatedAt: nowIso()
     };
@@ -4372,6 +4468,7 @@
     en.date = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : en.date;
     en.tag = HOSP_TAG_KEYS.indexOf(tag) >= 0 ? tag : en.tag;
     en.body = body.slice(0, 4000);
+    if (en.summary) en.summary = en.body;   // 구조화 기록은 요약도 같이 고칩니다.
     en.updatedAt = nowIso();
     hp.updatedAt = nowIso();
     persist();
@@ -4533,6 +4630,442 @@
   }
 
   /* ============================================================
+     v2.2.0 병원 막 메모 — AI 병원 매칭 · 신규 병원 자동 추가 · 구조화 축적
+     ------------------------------------------------------------
+     병원 탭 상단 [+ 히스토리 추가]로 들어와 병원 구분 없이 막 적은 메모를 붙여넣으면,
+     AI 호출 1번이 ① 등록된 병원 목록에서 가장 맞는 병원(matchedHospitalId)을 찾거나
+     목록에 없으면 신규 병원으로 제안하고 ② 날짜·구분·제목·구조화 요약·핵심 포인트로 정리합니다.
+     확인 화면에서 병원 검색·선택(또는 새 병원명)과 내용을 고친 뒤 저장하면
+     추가 AI 호출 없이 그 병원 타임라인에 쌓이고 병원 상세로 이동합니다.
+     ============================================================ */
+  var HIST_ADD_SCHEMA = {
+    type: 'OBJECT',
+    properties: {
+      matchedHospitalId: { type: 'STRING' },
+      isNewHospital: { type: 'BOOLEAN' },
+      suggestedHospitalName: { type: 'STRING' },
+      suggestedHospitalRegion: { type: 'STRING' },
+      suggestedHospitalNote: { type: 'STRING' },
+      date: { type: 'STRING' },
+      kind: { type: 'STRING', enum: HOSP_TAG_KEYS },
+      title: { type: 'STRING' },
+      summary: { type: 'STRING' },
+      keyPoints: { type: 'ARRAY', items: { type: 'STRING' } }
+    },
+    required: ['matchedHospitalId', 'isNewHospital', 'suggestedHospitalName', 'date', 'kind', 'title', 'summary', 'keyPoints']
+  };
+
+  function histNormDate(v) {
+    var date = String(v || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return today();
+    var p = date.split('-').map(Number);
+    var d = new Date(p[0], p[1] - 1, p[2]);
+    if (d.getFullYear() !== p[0] || d.getMonth() !== p[1] - 1 || d.getDate() !== p[2]) return today();
+    return date;
+  }
+  function hospMatchList() {
+    var list = (db.hospitals || []).slice(0, 80);
+    if (!list.length) return '(없음)';
+    return list.map(function (hp) {
+      return '- ' + hp.id + ' | ' + hp.name + (hp.dept ? ' | ' + hp.dept : '') + (hp.region ? ' | ' + hp.region : '');
+    }).join('\n');
+  }
+
+  function buildHistAddPrompt(memo) {
+    var a = ui.histAdd;
+    var hint = '';
+    if (a.mode === 'existing') {
+      var pre = hospitalById(a.hospId);
+      if (pre) hint = '\n[이미 고른 병원] ' + pre.id + ' | ' + pre.name + ' — 이 병원 기록으로 정리하고 matchedHospitalId에 이 id를 그대로 쓰새요.';
+    } else if (a.mode === 'new' && String(a.newName || '').trim()) {
+      hint = '\n[이미 정한 새 병원] ' + String(a.newName).trim() + ' — 목록에 없으니 isNewHospital은 true, suggestedHospitalName은 이 이름으로 쓰새요.';
+    }
+    return [
+      '당신은 병원 경영 컨설턴트의 현장 메모를 병원별 히스토리로 정리하는 도우미입니다.',
+      '사용자는 어느 병원에 대한 메모인지 정하지 않고 막 적은 메모를 그대로 붙여넣었습니다.',
+      '아래 [등록된 병원 목록]과 메모를 비교해 병원을 고르고, 한 건의 기록으로 정리하세요.',
+      '',
+      '[정리 규칙 — 메모에 없는 것은 만들지 않기]',
+      '1. 메모에 적힌 내용만으로 정리하세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
+      '2. matchedHospitalId: 메모의 병원명(또는 진료과·담당자 같은 단서)이 목록의 병원과 같은 곳이면 그 id를 글자 그대로. 확실하지 않으면 빈 문자열 "".',
+      '3. isNewHospital: 목록에 맞는 병원이 없을 때만 true. 맞는 병원이 있으면 false.',
+      '4. suggestedHospitalName: 신규 병원일 때만, 메모에 적힌 병원명을 그대로. 메모에 병원명이 없으면 빈 문자열로 두세요(추측해서 만들지 말 것). 기존 병원이면 빈 문자열.',
+      '5. suggestedHospitalRegion: 메모에 지역(예: 서울 강남, 경기 수원)이 있으면 그대로, 없으면 빈 문자열. 기존 병원이면 빈 문자열.',
+      '6. suggestedHospitalNote: 그 병원에 계속 기억할 한 줄(진료과·규모·담당자 등)이 메모에 있을 때만. 없으면 빈 문자열.',
+      '7. date: 메모에 날짜가 분명히 적혀 있으면 YYYY-MM-DD. 없으면 오늘 날짜(' + today() + ')를 그대로 쓰세요.',
+      '8. kind: 다음 중 정확히 하나만 — ' + HOSP_TAG_KEYS.join(', ') + '. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 해야 할 일·요청 과제는 "과제", 나머지는 "기타".',
+      '9. title: 이 기록을 한 눈에 알아볼 한국어 제목 20자 이내. 병원명을 반복하지 마세요.',
+      '10. summary: 메모의 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문의 표현과 수치를 그대로 살려 쓰세요.',
+      '11. keyPoints: 메모에서 바로 쓸 수 있는 사실을 2~5개, 각 60자 이내. 서로 다른 내용으로, 메모에 있는 것만.',
+      '',
+      '[등록된 병원 목록 — id | 이름 | 진료과 | 지역]',
+      hospMatchList(),
+      hint,
+      '',
+      '[오늘 날짜] ' + today(),
+      '',
+      '[붙여넣은 막 메모]',
+      String(memo || '').slice(0, 4000)
+    ].join('\n');
+  }
+
+  function normalizeHistAdd(raw, memo) {
+    if (!raw || typeof raw !== 'object') throw new Error('AI 정리 결과를 이해하지 못했어요. 다시 시도해 주세요.');
+    var hp = hospitalById(String(raw.matchedHospitalId || '').trim());
+    var name = String(raw.suggestedHospitalName || '').trim().slice(0, 60);
+    var region = String(raw.suggestedHospitalRegion || '').trim().slice(0, 40);
+    var note = String(raw.suggestedHospitalNote || '').trim().slice(0, 600);
+    /* 사용자가 화면에서 미리 정한 병원이 있으면 AI 판단보다 그 선택을 우선합니다. */
+    var a = ui.histAdd;
+    if (a.mode === 'existing') {
+      var pre = hospitalById(a.hospId);
+      if (pre) { hp = pre; name = pre.name; region = ''; note = ''; }
+    } else if (a.mode === 'new' && String(a.newName || '').trim()) {
+      hp = null;
+      name = String(a.newName).trim();
+    }
+    var tagRaw = String(raw.kind || raw.tag || '').trim();
+    if (HOSP_TAG_KEYS.indexOf(tagRaw) < 0) tagRaw = '기타';
+    var summary = String(raw.summary || '').trim().slice(0, 2000);
+    if (!summary) summary = String(memo || '').trim().slice(0, 2000);
+    var title = String(raw.title || '').trim().slice(0, 80);
+    if (!title) title = summary.split(/[.\n]/)[0].trim().slice(0, 40);
+    var points = Array.isArray(raw.keyPoints)
+      ? raw.keyPoints.map(function (p) { return String(p || '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8)
+      : [];
+    return {
+      hospId: hp ? hp.id : '',
+      name: hp ? hp.name : name,
+      region: region,
+      note: note,
+      date: histNormDate(raw.date),
+      tag: tagRaw,
+      title: title,
+      summary: summary,
+      keyPoints: points
+    };
+  }
+
+  async function structureHistAdd(memo) {
+    var raw = await callGemini(buildHistAddPrompt(memo), HIST_ADD_SCHEMA, 0.25);
+    return normalizeHistAdd(raw, memo);
+  }
+
+  /* ---------- 화면 ---------- */
+  function openHistAdd(preId) {
+    var pre = uiSnapshot();
+    ui.histAdd = blankHistAdd();
+    var hp = preId ? hospitalById(preId) : null;
+    if (hp) { ui.histAdd.mode = 'existing'; ui.histAdd.hospId = hp.id; }
+    ui.view = 'histadd';
+    render();
+    screenEl.scrollTop = 0;
+    pushNav(pre);
+  }
+
+  function renderHistAdd() {
+    var a = ui.histAdd;
+    var h = appbar({
+      eyebrow: '병원 히스토리',
+      title: a.stage === 'confirm' ? '정리 결과 확인' : '병원 히스토리 추가',
+      sub: a.stage === 'confirm' ? '병원과 내용을 확인하고 저장하세요' : '병원 구분 없이 막 적은 메모를 붙여넣으세요',
+      back: true,
+      backAct: 'histadd-back'
+    });
+    h += '<div class="flow">' +
+      '<span class="fs ' + (a.stage === 'form' ? 'on' : 'done') + '">1 메모</span><span class="fa">›</span>' +
+      '<span class="fs ' + (a.stage === 'confirm' ? 'on' : '') + '">2 병원·내용</span><span class="fa">›</span>' +
+      '<span class="fs">3 저장</span></div>';
+    if (a.stage === 'loading') h += renderHistAddLoading();
+    else if (a.stage === 'confirm') h += renderHistAddConfirm();
+    else h += renderHistAddForm();
+    return h;
+  }
+
+  function renderHistAddForm() {
+    var a = ui.histAdd;
+    var h = renderHistTargetCard();
+    h += '<div class="hform">' +
+      '<div class="fh">' + icon('pencil', 15) + '막 메모</div>' +
+      '<div class="field"><label for="haMemo">내용</label>' +
+        '<textarea class="textarea" id="haMemo" style="min-height:150px" maxlength="4000" placeholder="예) 11/27 한빛정형외과 방문. 병상 가동률 82%, 재활 삭감률 2.6%로 올랐고 원무팀이 삭감 사유 코드표를 정리해 둠. 다음 주까지 원인표 만들기로 함.">' + esc(a.memo) + '</textarea>' +
+        '<p class="help" style="margin-top:6px">병원명을 꼭 쓰지 않아도 됩니다. AI가 등록된 병원과 비교해 찾아 주고, 없으면 새 병원으로 제안합니다.</p></div>' +
+      '<div class="field"><label for="haDate">날짜</label><input class="input" id="haDate" type="date" value="' + esc(a.date) + '"></div>' +
+      '<div class="field" style="margin-bottom:0"><label>구분</label><div class="chips" style="margin-top:0">' +
+        HOSP_TAG_KEYS.map(function (t) {
+          return '<button class="chip' + (a.tag === t ? ' on' : '') + '" data-act="histadd-tag" data-tag="' + t + '">' + t + '</button>';
+        }).join('') + '</div></div>';
+    if (a.error) {
+      h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
+    }
+    h += '<div class="btn-row" style="margin-top:12px">' +
+      '<button class="btn ghost sm" style="flex:1.15" data-act="histadd-ai">' + icon('sparkles', 15) + 'AI로 정리해 보기</button>' +
+      '<button class="btn primary sm" style="flex:1" data-act="histadd-save">' + icon('check', 15) + '바로 저장</button></div>' +
+      '<p class="help" style="margin-top:9px">AI로 정리하면 병원 매칭과 날짜·구분·제목·요약·핵심 포인트를 확인 화면에서 고칠 수 있어요. 바로 저장은 지금 적은 그대로 쌓습니다.' +
+      (apiKey ? '' : ' AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요.') +
+      (offlineMode() ? ' 지금은 외부 전송 차단 모드라 AI 정리가 막혀 있어요.' : '') + '</p></div>';
+    return h;
+  }
+
+  function renderHistAddLoading() {
+    var steps = ['메모 읽는 중', '등록된 병원과 맞춰 보는 중', '날짜·구분·제목·핵심 포인트 정리 중'];
+    var h = '<div class="steps">';
+    steps.forEach(function (s, i) {
+      var cls = i < ui.histAdd.step ? 'done' : (i === ui.histAdd.step ? 'run' : '');
+      h += '<div class="step ' + cls + '"><span class="sd">' + (i < ui.histAdd.step ? '✓' : '') + '</span>' + s + '</div>';
+    });
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">AI가 병원을 찾고 기록을 정리하고 있어요. 보통 3~8초 걸립니다.</p>';
+    return h;
+  }
+
+  function renderHistAddConfirm() {
+    var a = ui.histAdd;
+    var hp = a.mode === 'existing' ? hospitalById(a.hospId) : null;
+    var newName = String(a.newName || '').trim();
+    var h = '';
+    if (hp) {
+      h += '<div class="clarify"><span class="ic">' + icon('hospital', 16) + '</span><div>' +
+        '<b>기존 병원과 연결</b><p>「' + esc(dispOrg(hp.name)) + '」 기록으로 저장합니다.</p>' +
+        '<span class="hint">' + (a.aiMatched ? 'AI가 등록된 병원에서 찾았어요. ' : '') + '다른 병원이면 아래 [기존 병원 검색]에서 바꿀 수 있어요.</span></div></div>';
+    } else {
+      h += '<div class="clarify"><span class="ic">' + icon('plus', 16) + '</span><div>' +
+        '<b>신규 병원으로 추가</b><p>' + (newName ? '「' + esc(newName) + '」 병원을 새로 만들어 이 기록을 저장합니다.' : '메모에서 병원명을 찾지 못했어요. 아래에 새 병원명을 적어 주세요.') + '</p>' +
+        '<span class="hint">' + (a.aiMatched ? 'AI가 찾은 기존 병원 대신 새 병원으로 추가합니다. ' : '') + '기존 병원이면 아래 [기존 병원 검색]에서 골라 주세요.</span></div></div>';
+    }
+    h += renderHistTargetCard();
+    h += '<div class="hform" style="border-color:var(--indigo-line)">' +
+      '<div class="fh" style="color:var(--indigo-dark)">' + icon('sparkles', 15) + 'AI가 이렇게 정리했어요</div>' +
+      '<p class="help" style="margin:-2px 0 11px">확인하고 고친 뒤 저장하세요. 저장하기 전에는 기록에 쌓이지 않습니다.</p>' +
+      '<div class="field"><label for="haDate">날짜</label><input class="input" id="haDate" type="date" value="' + esc(a.date) + '"></div>' +
+      '<div class="field"><label>구분</label><div class="chips" style="margin-top:0">' +
+        HOSP_TAG_KEYS.map(function (t) {
+          return '<button class="chip' + (a.tag === t ? ' on' : '') + '" data-act="histadd-tag" data-tag="' + t + '">' + t + '</button>';
+        }).join('') + '</div></div>' +
+      '<div class="field"><label for="haTitle">제목</label><input class="input" id="haTitle" maxlength="80" placeholder="예: 재활 삭감률·가동률 점검" value="' + esc(a.title) + '"></div>' +
+      '<div class="field"><label for="haSummary">구조화 요약</label><textarea class="textarea" id="haSummary" style="min-height:112px">' + esc(a.summary) + '</textarea></div>' +
+      '<div class="field" style="margin-bottom:0"><label for="haPoints">핵심 포인트 <span style="color:var(--slate-400);font-weight:600">(한 줄에 하나)</span></label>' +
+        '<textarea class="textarea" id="haPoints" style="min-height:96px">' + esc((a.keyPoints || []).join('\n')) + '</textarea></div>' +
+      '<div class="btn-row" style="margin-top:14px"><button class="btn ghost sm" style="flex:1" data-act="histadd-cancel">취소</button>' +
+        '<button class="btn primary sm" style="flex:1.5" data-act="histadd-confirm-save">' + icon('check', 15) + '병원 히스토리에 저장</button></div>' +
+      '<details class="orig" style="margin-top:12px"><summary>내가 적은 원문 보기</summary><pre>' + esc(a.raw || a.memo) + '</pre></details>' +
+      '</div>';
+    return h;
+  }
+
+  /* 병원 선택 카드 — 기존 병원 검색·선택 / 새 병원으로 추가 (폼·확인 화면 공통) */
+  function histTargetLabel() {
+    var a = ui.histAdd;
+    if (a.mode === 'existing') {
+      var hp = hospitalById(a.hospId);
+      if (hp) {
+        var sub = [hp.dept, hp.region].filter(Boolean).join(' · ');
+        return '<span class="pk-nm">' + esc(dispOrg(hp.name)) + '</span>' + (sub ? '<span class="pk-sub">' + esc(sub) + '</span>' : '');
+      }
+      return '<span class="pk-sub">고른 병원을 찾지 못했어요. 다시 골라 주세요.</span>';
+    }
+    if (a.mode === 'new') {
+      var nm = String(a.newName || '').trim();
+      return (nm ? '<span class="pk-nm">' + esc(nm) + '</span>' : '<span class="pk-nm" style="color:var(--slate-400)">새 병원명을 적어 주세요</span>') + '<span class="tag ai">신규</span>';
+    }
+    return '<span class="pk-sub">아직 고르지 않음 — AI가 찾거나 아래에서 직접 고르세요</span>';
+  }
+  function histNewFromSearchLabel() {
+    var q = String(ui.histAdd.search || '').trim();
+    return q ? '+ \'' + q + '\' 새 병원으로 추가' : '+ 새 병원으로 추가';
+  }
+  function renderHistTargetCard() {
+    var a = ui.histAdd;
+    var h = '<div class="hform" style="margin-bottom:12px">' +
+      '<div class="fh">' + icon('hospital', 15) + '병원 선택</div>' +
+      '<div class="pick-now">' + histTargetLabel() + '</div>';
+    if (a.pick) {
+      h += '<div class="searchbar sm" style="margin-top:10px">' + icon('search', 16) +
+        '<input class="search-input" id="haSearch" type="search" autocomplete="off" placeholder="등록된 병원명 · 메모 · 태그 검색" value="' + esc(a.search) + '"></div>';
+      h += '<div class="hpick-list">';
+      var list = (db.hospitals || []).slice().sort(function (x, y) { return String(x.name).localeCompare(String(y.name), 'ko'); });
+      list.forEach(function (hp) {
+        var sub = [hp.dept, hp.region].filter(Boolean).join(' · ');
+        h += '<button class="hpick' + (a.mode === 'existing' && a.hospId === hp.id ? ' on' : '') + '" data-act="histadd-pick" data-hosp="' + hp.id + '" data-search="' + esc(hospSearchText(hp)) + '">' +
+          '<b>' + esc(dispOrg(hp.name)) + '</b>' +
+          (sub ? '<span class="sub">' + esc(sub) + '</span>' : '') +
+          '<span class="cnt">기록 ' + (hp.history || []).length + '</span></button>';
+      });
+      if (!list.length) h += '<p class="muted" style="margin:8px 0 0">아직 등록된 병원이 없어요. 새 병원으로 추가하세요.</p>';
+      h += '<p class="muted" id="haPickNone" style="margin:8px 0 0" hidden>검색 결과가 없어요. 아래에서 새 병원으로 추가해 보세요.</p>';
+      h += '<button class="hpick new" id="haNewFromSearch" data-act="histadd-new-from-search">' + esc(histNewFromSearchLabel()) + '</button>';
+      h += '</div>';
+    }
+    h += '<div class="btn-row" style="margin-top:10px">' +
+      '<button class="btn ghost sm" style="flex:1" data-act="histadd-pick-toggle">' + icon('search', 15) + (a.pick ? '목록 닫기' : '기존 병원 검색') + '</button>' +
+      '<button class="btn ghost sm" style="flex:1" data-act="histadd-new-mode">' + icon('plus', 15) + '새 병원으로 추가</button></div>';
+    if (a.mode === 'new') {
+      h += '<div class="field" style="margin-top:12px"><label for="haNewName">새 병원명 <span style="color:var(--red)">*</span></label>' +
+          '<input class="input" id="haNewName" maxlength="60" placeholder="예: 새빛요양병원" value="' + esc(a.newName) + '"></div>' +
+        '<div class="field"><label for="haNewRegion">지역 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
+          '<input class="input" id="haNewRegion" maxlength="40" placeholder="예: 경기 수원" value="' + esc(a.newRegion) + '"></div>' +
+        '<div class="field" style="margin-bottom:0"><label for="haNewNote">병원 메모 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
+          '<textarea class="textarea" id="haNewNote" style="min-height:64px" maxlength="600" placeholder="진료과·규모처럼 계속 기억할 내용">' + esc(a.newNote) + '</textarea></div>';
+    }
+    h += '</div>';
+    return h;
+  }
+
+  /* 목록 필터 — 입력 중에는 다시 그리지 않고 행만 숨깁니다(커서 유지) */
+  function applyHistAddPick() {
+    var q = String(ui.histAdd.search || '').trim().toLowerCase();
+    var n = 0;
+    Array.prototype.forEach.call(document.querySelectorAll('.hpick[data-search]'), function (el) {
+      var show = !q || (el.getAttribute('data-search') || '').indexOf(q) >= 0;
+      el.hidden = !show;
+      if (show) n += 1;
+    });
+    var none = document.getElementById('haPickNone');
+    if (none) none.hidden = !(q && n === 0);
+    var b = document.getElementById('haNewFromSearch');
+    if (b) b.textContent = histNewFromSearchLabel();
+  }
+
+  /* ---------- AI ---------- */
+  function runHistAddAI() {
+    if (offlineBlocked()) return;
+    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
+    var a = ui.histAdd;
+    var memoEl = document.getElementById('haMemo');
+    var memo = String((memoEl ? memoEl.value : a.memo) || '').trim();
+    if (memo.length < 5) { toast('정리할 메모를 5자 이상 적어 주세요.', true); return; }
+    var dateEl = document.getElementById('haDate');
+    if (dateEl && dateEl.value) a.date = dateEl.value;
+    a.memo = memo;
+    var pre = uiSnapshot();
+    a.stage = 'loading'; a.step = 0; a.error = ''; a.raw = memo;
+    renderKeepScroll();
+    var timers = [];
+    timers.push(setTimeout(function () { if (ui.histAdd.stage === 'loading') { ui.histAdd.step = 1; renderKeepScroll(); } }, 1200));
+    timers.push(setTimeout(function () { if (ui.histAdd.stage === 'loading') { ui.histAdd.step = 2; renderKeepScroll(); } }, 2800));
+
+    structureHistAdd(memo).then(function (res) {
+      timers.forEach(clearTimeout);
+      if (ui.histAdd.stage !== 'loading') return;
+      var cur = ui.histAdd;
+      cur.stage = 'confirm';
+      cur.error = '';
+      cur.date = res.date;
+      cur.tag = res.tag;
+      cur.title = res.title;
+      cur.summary = res.summary;
+      cur.keyPoints = res.keyPoints;
+      cur.mode = res.hospId ? 'existing' : 'new';
+      cur.hospId = res.hospId;
+      cur.newName = res.name;
+      cur.newRegion = res.region;
+      cur.newNote = res.note;
+      cur.aiMatched = !!res.hospId;
+      cur.pick = false;
+      cur.search = '';
+      render();
+      screenEl.scrollTop = 0;
+      pushNav(pre);
+      toast(res.hospId ? 'AI가 「' + dispOrg(res.name) + '」 기록으로 찾았어요.' : 'AI가 정리했어요. 병원을 확인해 주세요.');
+    }).catch(function (err) {
+      timers.forEach(clearTimeout);
+      if (ui.histAdd.stage !== 'loading') return;
+      ui.histAdd.stage = 'form';
+      ui.histAdd.error = err && err.message ? err.message : 'AI 정리에 실패했어요. 다시 시도해 주세요.';
+      renderKeepScroll();
+      toast(ui.histAdd.error, true);
+    });
+  }
+
+  /* ---------- 저장 ---------- */
+  /* 지금 고른 병원(기존) 또는 새 병원(없으면 만들어)을 정합니다. */
+  function histAddResolveTarget() {
+    var a = ui.histAdd;
+    if (a.mode === 'existing') {
+      var hp = hospitalById(a.hospId);
+      if (!hp) return { error: '기존 병원을 골라 주세요.' };
+      return { hp: hp };
+    }
+    if (a.mode !== 'new') {
+      return { error: '어느 병원 기록인지 골라 주세요. 기존 병원을 검색하거나 새 병원으로 추가할 수 있어요.' };
+    }
+    var name = String(a.newName || '').trim().slice(0, 60);
+    if (!name) return { error: '새 병원명을 입력해 주세요.' };
+    var dup = (db.hospitals || []).filter(function (h) { return String(h.name || '').trim() === name; })[0];
+    if (dup) return { hp: dup };
+    var created = {
+      id: uid('hosp'), name: name, dept: '', region: String(a.newRegion || '').trim().slice(0, 40),
+      contact: '', memo: String(a.newNote || '').trim().slice(0, 600), tags: [], history: [],
+      createdAt: nowIso(), updatedAt: nowIso()
+    };
+    db.hospitals.push(created);
+    return { hp: created, created: true };
+  }
+
+  /* 저장하고 그 병원 상세로 이동 — 히스토리에 현재 항목(추가 화면)을 대신 넣어
+     뒤로가기 한 번에 병원 목록으로 돌아가게 합니다. */
+  function goHospitalAfterHistAdd(id, dropEntry) {
+    ui.hosId = id;
+    ui.hist = blankHist();
+    ui.histAi = null;
+    ui.histTag = 'all';
+    ui.histSearch = '';
+    ui.histAdd = blankHistAdd();
+    ui.view = 'hospital';
+    render();
+    screenEl.scrollTop = 0;
+    if (dropEntry && navIndex > 0) {
+      /* 확인 화면은 [AI로 정리] 때 히스토리에 한 칸 쌓입니다. 그 칸을 걷어내고
+         바로 아래(추가 화면) 항목을 병원 상세로 바꿔, 뒤로가기 한 번에 병원 목록으로 돌아가게 합니다. */
+      navStack = navStack.slice(0, navIndex);
+      navIndex -= 1;
+      navStack[navIndex] = uiSnapshot();
+      expectedPops.push(navIndex);
+      try { history.back(); } catch (e) { expectedPops.pop(); }
+      return;
+    }
+    replaceNav();
+  }
+
+  function saveHistAddDirect() {
+    var a = ui.histAdd;
+    var memoEl = document.getElementById('haMemo');
+    var memo = String((memoEl ? memoEl.value : a.memo) || '').trim();
+    if (memo.length < 2) { toast('메모를 적어 주세요.', true); return; }
+    var t = histAddResolveTarget();
+    if (t.error) { toast(t.error, true); return; }
+    var dateEl = document.getElementById('haDate');
+    var date = dateEl && dateEl.value ? dateEl.value : a.date;
+    addHistEntry(t.hp, { date: date, tag: a.tag, body: memo, raw: memo, source: 'direct' });
+    var nm = dispOrg(t.hp.name);
+    goHospitalAfterHistAdd(t.hp.id);
+    toast((t.created ? '새 병원을 추가하고 기록을 저장했어요 · ' : '기록을 저장했어요 · ') + nm);
+  }
+
+  function saveHistAddConfirm() {
+    var a = ui.histAdd;
+    if (a.stage !== 'confirm') return;
+    var dateEl = document.getElementById('haDate');
+    var titleEl = document.getElementById('haTitle');
+    var sumEl = document.getElementById('haSummary');
+    var ptEl = document.getElementById('haPoints');
+    if (dateEl && dateEl.value) a.date = dateEl.value;
+    if (titleEl) a.title = titleEl.value;
+    if (sumEl) a.summary = sumEl.value;
+    if (ptEl) a.keyPoints = splitLines(ptEl.value);
+    var summary = String(a.summary || '').trim();
+    if (!summary) { toast('구조화 요약을 확인해 주세요.', true); return; }
+    var t = histAddResolveTarget();
+    if (t.error) { toast(t.error, true); return; }
+    addHistEntry(t.hp, {
+      date: a.date, tag: a.tag, title: a.title, summary: summary, body: summary,
+      keyPoints: a.keyPoints, raw: a.raw || a.memo, source: 'ai'
+    });
+    var nm = dispOrg(t.hp.name);
+    goHospitalAfterHistAdd(t.hp.id, true);
+    toast((t.created ? '새 병원을 추가하고 기록을 저장했어요 · ' : '기록을 저장했어요 · ') + nm);
+  }
+
+  /* ============================================================
      탭바 & 렌더
      ============================================================ */
   function renderTabbar() {
@@ -4557,6 +5090,7 @@
       case 'deck': html = renderDeck(); break;
       case 'hospitals': html = renderHospitals(); break;
       case 'hospital': html = renderHospital(); break;
+      case 'histadd': html = renderHistAdd(); break;
       case 'add': html = renderAdd(); break;
       case 'gen': html = renderGen(); break;
       case 'stats': html = renderStats(); break;
@@ -4567,6 +5101,7 @@
     screenEl.innerHTML = html;
     if (ui.view === 'hospitals') applyHospFilter();
     if (ui.view === 'hospital') applyHistFilter();
+    if (ui.view === 'histadd') applyHistAddPick();
     if (ui.view === 'library') applyKnowledgeFilter();
     screenEl.classList.toggle('no-tabs', TAB_VIEWS.indexOf(ui.view) < 0);
     renderTabbar();
@@ -4622,11 +5157,22 @@
         hint: '',
         hospitals: db.hospitals.length,
         histories: histTotal(),
-        hospital: hp ? { id: hp.id, name: hp.name, dept: hp.dept, histories: hp.history.length } : null,
+        hospital: hp ? { id: hp.id, name: hp.name, dept: hp.dept, region: hp.region || '', histories: hp.history.length } : null,
+        hosId: ui.hosId || '',
         histStage: ui.histAi ? ui.histAi.stage : 'form',
         histTag: ui.hist ? ui.hist.tag : '',
         histBody: ui.hist ? ui.hist.body : '',
         histVisible: document.querySelectorAll ? document.querySelectorAll('.hitem:not([hidden])').length : 0,
+        histAddStage: ui.histAdd ? ui.histAdd.stage : 'form',
+        histAddMode: ui.histAdd ? ui.histAdd.mode : '',
+        histAddHospId: ui.histAdd ? (ui.histAdd.hospId || '') : '',
+        histAddName: ui.histAdd ? (ui.histAdd.newName || '') : '',
+        histAddTitle: ui.histAdd ? (ui.histAdd.title || '') : '',
+        histAddSummary: ui.histAdd ? (ui.histAdd.summary || '') : '',
+        histAddPoints: ui.histAdd ? (ui.histAdd.keyPoints || []).length : 0,
+        histAddError: ui.histAdd ? (ui.histAdd.error || '') : '',
+        histAddSearch: ui.histAdd ? (ui.histAdd.search || '') : '',
+        histAddVisible: document.querySelectorAll ? document.querySelectorAll('.hpick[data-search]:not([hidden])').length : 0,
         addStage: ui.add.stage, targetSel: ui.add.targetSel,
         hasInterp: !!ui.add.interp, interpText: ui.add.interpText || '',
         interpCat: ui.add.interpCat || '',

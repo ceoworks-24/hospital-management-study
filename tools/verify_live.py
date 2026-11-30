@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
-"""병원경영스터디 라이브 검증 v2.0.0 — Playwright(Chromium) 390×844 모바일 뷰포트.
+"""병원경영스터디 라이브 검증 v2.2.0 — Playwright(Chromium) 390×844 모바일 뷰포트.
 
 사용법:
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v2.1.0 — 복습 문제 수 선택 + v2.0.0 지식 허브)
-- 복습 문제 수 5·10·15·20 칩: 홈 히어로·카테고리 상세에 같은 칩, 기본 10, 선택값 localStorage 기억,
-  선택 수가 AI 출제 프롬프트([분량] 정확히 N문항)·세션 문항 수·저장된 문제 복습·로컬 출제에 반영
-- 15·20문항은 AI 타임아웃을 40초로 늘려 짧은 타임아웃에서도 완주
-- 지식 추가: AI 호출 1번(카테고리 배정 + 요약 + 지식 노트만) · 카드·퀴즈 미생성 · thinkingConfig.thinkingBudget=0 전송
-- 확인 화면 수정 → [지식 허브에 저장]이 추가 AI 호출 없이 즉시 저장 · [AI 없이 그대로 저장]도 즉시
-- 지식 탭 = 지식 허브: 노트 검색·열람·수정·카테고리 이동
-- 홈 [전체 지식 복습 시작] / 카테고리 [이 카테고리 복습하기]: 저장된 노트에서 6~8문항, noteId·sourceQuote 근거 연결
-- 키 없음·외부 전송 차단 모드: 저장된 노트로 로컬 문제 복습(외부 요청 0건)
-- 속도: 22초 AbortController 타임아웃 안내, thinkingConfig 400 거절 시 자동 제외 재시도, 503 혼잡 시 짧은 재시도·모델 우회
-- 보안 4종(PIN·암호화 백업·외부 전송 차단·민감정보 마스킹), 병원 탭 히스토리, 안드로이드 뒤로가기, 백업 호환, PWA 오프라인
+검증 범위 (v2.2.0 — 병원 막 메모 AI 매칭 · 신규 병원 자동 추가 · 히스토리 구조화)
+- 병원 탭 상단 [+ 히스토리 추가](앱바 + · 본문 버튼): 병원을 미리 정하지 않은 화면 진입
+- AI로 정리해 보기 1회 호출: 등록된 병원 목록 포함 · matchedHospitalId/isNewHospital/제목/핵심 포인트 스키마 · thinkingBudget 0
+- 기존 병원 매칭 → 확인 화면에 병원명 · 병원 검색으로 다른 병원 선택 · 새 병원 토글 · 제목/요약/핵심 포인트 수정
+- [병원 히스토리에 저장]: 추가 AI 호출 0으로 저장하고 그 병원 상세로 이동 · 뒤로가기로 목록 복귀
+- 신규 병원(matched 없음) → 병원 자동 생성 + 기록 저장
+- AI 없이 [바로 저장]: 기존 병원 선택 · 검색어로 신규 병원 생성 · "병원 미선택" 안내
+- v2.1.0 복습 문제 수 선택 + v2.0.0 지식 허브 + 보안 4종 · 병원 탭 히스토리(할 일 UI 없음) · 안드로이드 뒤로가기 · 백업 호환 · PWA 오프라인
 
 Gemini 호출은 실제 키 없이 응답을 모킹하고, 전송된 프롬프트/스키마/생성설정을 검사합니다.
 """
@@ -177,6 +174,67 @@ HIST_AI = {
     ),
 }
 
+# ----------------------------------------------------------------
+#  v2.2.0 병원 막 메모 — AI 병원 매칭·신규 추가·구조화
+# ----------------------------------------------------------------
+HADD_HOSP = '한빛정형외과의원'
+HADD_MEMO_MATCH = (
+    '11월 27일 한빛정형외과 방문. 병상 가동률 82%, 재활치료 삭감률 2.6%(지난달 2.1%). '
+    '원무팀이 삭감 사유 코드표를 정리해 둠. 다음 주까지 원인표 만들고 퇴원 지연 환자 사전 점검하기로 함.'
+)
+HADD_MEMO_NEW = (
+    '12월 2일 새빛요양병원(경기 수원) 첫 미팅. 120병상, 요양병원 인증 준비 중이라고 함. '
+    '간호 인력 3명 부족하고 야간 근무표 개편 요청받음.'
+)
+HADD_MEMO_PLAIN = '삭감률이 또 올랐다. 원인은 기록 미비. 다음 주에 서식 표준화 이야기하기로.'
+HADD_AI_MATCH = {
+    'matchedHospitalId': '__MATCH__',
+    'isNewHospital': False,
+    'suggestedHospitalName': '',
+    'suggestedHospitalRegion': '',
+    'suggestedHospitalNote': '',
+    'date': '2026-11-27',
+    'kind': '점검',
+    'title': '재활 삭감률·병상 가동률 점검',
+    'summary': (
+        '11월 27일 방문에서 병상 가동률이 82%, 재활치료 삭감률이 2.6%로 지난달 2.1%보다 올랐음을 확인했습니다. '
+        '원무팀이 삭감 사유 코드표를 정리해 두었고, 다음 주까지 원인표 작성과 퇴원 지연 환자 사전 점검을 하기로 했습니다.'
+    ),
+    'keyPoints': [
+        '병상 가동률은 82%였다.',
+        '재활치료 삭감률은 2.6%로 전월 2.1%보다 올랐다.',
+        '다음 주까지 원인표 작성과 퇴원 지연 환자 사전 점검을 하기로 했다.'
+    ],
+}
+HADD_AI_NEW = {
+    'matchedHospitalId': '',
+    'isNewHospital': True,
+    'suggestedHospitalName': '새빛요양병원',
+    'suggestedHospitalRegion': '경기 수원',
+    'suggestedHospitalNote': '요양병원 · 120병상 · 인증 준비 중',
+    'date': '2026-12-02',
+    'kind': '미팅',
+    'title': '새빛요양병원 첫 미팅',
+    'summary': (
+        '12월 2일 새빛요양병원(경기 수원) 첫 미팅에서 120병상 규모와 요양병원 인증을 준비 중임을 확인했습니다. '
+        '간호 인력이 3명 부족하고 야간 근무표 개편을 요청받았습니다.'
+    ),
+    'keyPoints': [
+        '120병상 규모로 요양병원 인증을 준비 중이다.',
+        '간호 인력이 3명 부족하다.',
+        '야간 근무표 개편을 요청받았다.'
+    ],
+}
+HADD_DB = {
+    'version': 2, 'decks': [],
+    'hospitals': [{
+        'id': 'hosp-hanbit', 'name': HADD_HOSP, 'dept': '정형외과', 'region': '서울 강남',
+        'contact': '김민수 원장', 'memo': '주 1회 방문 자문', 'tags': ['재활'],
+        'createdAt': '2026-11-20T00:00:00Z', 'updatedAt': '2026-11-20T00:00:00Z', 'history': []
+    }],
+    'srs': {}, 'log': [], 'daily': {}
+}
+
 results = []
 captured = []          # {prompt, schema, config} — Gemini로 전송된 요청
 category_id = {'value': ''}
@@ -274,6 +332,29 @@ def hist_response(prompt):
     return json.loads(json.dumps(HIST_AI))
 
 
+def hist_add_response(prompt):
+    """[붙여넣은 막 메모] 페이로드 — 실제 AI처럼 목록에서 병원을 찾거나 신규 병원을 제안합니다."""
+    rows = re.findall(r'- (hosp-[A-Za-z0-9_\-]+) \| ([^|\n]+)', prompt)
+    memo = prompt.split('[붙여넣은 막 메모]')[-1]
+    if '새빛' in memo:
+        return json.loads(json.dumps(HADD_AI_NEW))
+    if '한빛' in memo:
+        for hid, name in rows:
+            if '한빛' in name:
+                resp = json.loads(json.dumps(HADD_AI_MATCH))
+                resp['matchedHospitalId'] = hid
+                return resp
+    resp = json.loads(json.dumps(HADD_AI_MATCH))
+    resp['matchedHospitalId'] = ''
+    resp['isNewHospital'] = True
+    resp['suggestedHospitalName'] = ''
+    resp['title'] = '삭감률 상승 원인 점검'
+    resp['summary'] = HADD_MEMO_PLAIN
+    resp['keyPoints'] = ['삭감률이 또 올랐다.', '원인은 기록 미비로 보인다.']
+    resp['kind'] = '이슈'
+    return resp
+
+
 def handle_gemini(route):
     req = route.request
     headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
@@ -297,7 +378,8 @@ def handle_gemini(route):
             route.fulfill(status=400, headers=headers, body=json.dumps(body))
             return
         captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature'), 'config': cfg})
-        payload = (hist_response(prompt) if '[오늘 적은 메모]' in prompt else
+        payload = (hist_add_response(prompt) if '[붙여넣은 막 메모]' in prompt else
+                   hist_response(prompt) if '[오늘 적은 메모]' in prompt else
                    review_response(prompt) if '[내 지식 노트]' in prompt else
                    study_response(prompt))
         body = {'candidates': [{'content': {'parts': [{'text': json.dumps(payload, ensure_ascii=False)}]},
@@ -393,7 +475,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 2.1.0', '2.1.0' in pg.inner_text('.screen'))
+        check('버전 표시 2.2.0', '2.2.0' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(300)
@@ -580,7 +662,7 @@ def main():
               doc_dl.suggested_filename)
         doc_text = open(doc_dl.path(), encoding='utf-8').read()
         check('.doc: Word HTML 형식', '<html' in doc_text and 'urn:schemas-microsoft-com:office:word' in doc_text)
-        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.1.0' in doc_text and '카테고리 2개' in doc_text)
+        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.0' in doc_text and '카테고리 2개' in doc_text)
         deck_titles = [d['title'] for d in db_of(pg)['decks']]
         check('.doc: 카테고리 제목(h2)', len(deck_titles) == 2 and all(('<h2>' + t + '</h2>') in doc_text for t in deck_titles), deck_titles)
         check('.doc: 노트 제목(h3)', '수정된 지식 노트' in doc_text)
@@ -849,6 +931,7 @@ def main():
 
         run_security_section(browser)
         run_hospital_section(browser)
+        run_histadd_section(browser)
         run_nav_section(browser)
         run_pwa_section(browser)
 
@@ -1091,6 +1174,247 @@ def run_hospital_section(browser):
 
 
 # ============================================================
+#  병원 막 메모 — AI 병원 매칭 · 신규 병원 추가 · 구조화 (v2.2.0)
+# ============================================================
+def run_histadd_section(browser):
+    ctx, pg, errs = new_page(browser)
+    pg.evaluate("(db) => localStorage.setItem('hms.db.v1', JSON.stringify(db))", HADD_DB)
+    pg.evaluate("(k) => localStorage.setItem('hms.gemini.key', k)", TEST_KEY)
+    pg.reload(wait_until='networkidle')
+    pg.wait_for_timeout(400)
+    pg.click('.tab[data-view="hospitals"]')
+    pg.wait_for_timeout(300)
+
+    # ---------- 진입점 ----------
+    check('앱바 + = 히스토리 추가', pg.locator('.appbar [data-act="histadd-open"]').count() == 1)
+    check('본문 히스토리 추가 버튼', pg.locator('.screen [data-act="histadd-open"]').count() == 2,
+          pg.locator('.screen [data-act="histadd-open"]').count())
+    check('새 병원 등록 버튼 유지', pg.locator('[data-act="hosp-new"]').count() == 1)
+    pg.screenshot(path=os.path.join(OUT_DIR, 'live_hospitals.png'))
+
+    pg.locator('.appbar [data-act="histadd-open"]').click()
+    pg.wait_for_timeout(350)
+    st = state(pg)
+    check('히스토리 추가 화면', pg.inner_text('h1') == '병원 히스토리 추가', pg.inner_text('h1'))
+    check('히스토리 추가 뷰', st and st['view'] == 'histadd', st and st['view'])
+    check('병원 미선택 안내', '아직 고르지 않음' in pg.inner_text('.pick-now'), pg.inner_text('.pick-now'))
+    check('막 메모 입력칸', pg.locator('#haMemo').count() == 1)
+    check('AI·바로 저장 버튼', pg.locator('[data-act="histadd-ai"]').count() == 1 and
+          pg.locator('[data-act="histadd-save"]').count() == 1)
+    check('2단계 흐름 표시', '1 메모' in pg.inner_text('.flow') and '2 병원·내용' in pg.inner_text('.flow'))
+    pg.screenshot(path=os.path.join(OUT_DIR, 'live_histadd.png'))
+
+    # ---------- 빈 입력 · 병원 미선택 ----------
+    pg.click('[data-act="histadd-save"]')
+    pg.wait_for_timeout(250)
+    check('메모 없이 저장 안내', '메모를 적어 주세요' in pg.evaluate('window.HMS.getState().lastToast'),
+          pg.evaluate('window.HMS.getState().lastToast'))
+    pg.fill('#haMemo', HADD_MEMO_MATCH)
+    pg.click('[data-act="histadd-save"]')
+    pg.wait_for_timeout(250)
+    toast = pg.evaluate('window.HMS.getState().lastToast')
+    check('병원 미선택 저장 안내', '어느 병원 기록인지' in toast, toast)
+    check('병원 미선택 저장은 미저장', (state(pg) or {}).get('histories') == 0)
+    check('병원 미선택 화면 유지', (state(pg) or {}).get('view') == 'histadd')
+
+    # ---------- AI 정리 1회 호출 ----------
+    before = len(captured)
+    pg.click('[data-act="histadd-ai"]')
+    pg.wait_for_selector('[data-act="histadd-confirm-save"]', timeout=15000)
+    check('막 메모 AI 정리 호출 1회', len(captured) - before == 1, len(captured) - before)
+    hprompt = captured[-1]['prompt']
+    hsprops = (captured[-1]['schema'] or {}).get('properties', {})
+    check('프롬프트: 등록된 병원 목록 포함', '[등록된 병원 목록' in hprompt and 'hosp-hanbit' in hprompt)
+    check('프롬프트: 막 메모 원문 포함', '한빛정형외과 방문' in hprompt and '재활치료 삭감률 2.6%' in hprompt)
+    check('프롬프트: 병원명 지어내기 금지', '새로 만들어 넣지 마세요' in hprompt and '추측해서 만들지 말 것' in hprompt and 'isNewHospital' in hprompt)
+    check('스키마: 병원 매칭·신규 필드',
+          {'matchedHospitalId', 'isNewHospital', 'suggestedHospitalName',
+           'suggestedHospitalRegion', 'suggestedHospitalNote'} <= set(hsprops.keys()), list(hsprops.keys()))
+    check('스키마: 날짜·구분·제목·요약·핵심 포인트',
+          {'date', 'kind', 'title', 'summary', 'keyPoints'} <= set(hsprops.keys()), list(hsprops.keys()))
+    check('스키마: 구분 enum 5종', hsprops.get('kind', {}).get('enum') == ['미팅', '이슈', '점검', '과제', '기타'],
+          hsprops.get('kind', {}).get('enum'))
+    check('스키마: 핵심 포인트 배열', (hsprops.get('keyPoints') or {}).get('type') == 'ARRAY',
+          hsprops.get('keyPoints'))
+    check('막 메모 thinkingBudget 0',
+          (captured[-1]['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0,
+          captured[-1]['config'].get('thinkingConfig'))
+
+    st = state(pg)
+    check('확인 화면 도달', st and st['histAddStage'] == 'confirm', st and st['histAddStage'])
+    check('AI가 기존 병원 매칭', st and st['histAddMode'] == 'existing' and st['histAddHospId'] == 'hosp-hanbit',
+          (st or {}).get('histAddHospId'))
+    check('기존 병원과 연결 안내', '기존 병원과 연결' in pg.inner_text('.clarify'))
+    check('매칭 병원명 표시', HADD_HOSP in pg.inner_text('.pick-now'))
+    check('AI 제목·핵심 포인트 채움',
+          st and st['histAddTitle'] == '재활 삭감률·병상 가동률 점검' and st['histAddPoints'] == 3,
+          ((st or {}).get('histAddTitle'), (st or {}).get('histAddPoints')))
+    check('AI 날짜·구분 반영', pg.input_value('#haDate') == '2026-11-27' and
+          pg.locator('.hform .chip.on').first.inner_text() == '점검',
+          (pg.input_value('#haDate'), pg.locator('.hform .chip.on').first.inner_text()))
+    pg.wait_for_timeout(2700)   # 토스트가 사라진 화면으로 촬영
+    pg.screenshot(path=os.path.join(OUT_DIR, 'live_histadd_confirm.png'))
+
+    # ---------- 새 병원 토글 → 기존 병원 검색·선택 ----------
+    pg.click('[data-act="histadd-new-mode"]')
+    pg.wait_for_timeout(300)
+    st = state(pg)
+    check('새 병원으로 추가 토글', st and st['histAddMode'] == 'new' and pg.locator('#haNewName').count() == 1,
+          (st or {}).get('histAddMode'))
+    check('신규 병원 안내 문구', '신규 병원으로 추가' in pg.inner_text('.clarify'))
+    pg.fill('#haNewName', '한빛정형외과의원 분원')
+    pg.click('[data-act="histadd-pick-toggle"]')
+    pg.wait_for_timeout(300)
+    pg.fill('#haSearch', '없는병원')
+    pg.wait_for_timeout(250)
+    check('병원 검색 필터(불일치 0)', (state(pg) or {}).get('histAddVisible') == 0,
+          (state(pg) or {}).get('histAddVisible'))
+    check('검색 결과 없음 안내', pg.locator('#haPickNone').is_visible())
+    pg.fill('#haSearch', '한빛')
+    pg.wait_for_timeout(250)
+    check('병원 검색 일치 1곳', (state(pg) or {}).get('histAddVisible') == 1,
+          (state(pg) or {}).get('histAddVisible'))
+    pg.click('.hpick[data-hosp="hosp-hanbit"]')
+    pg.wait_for_timeout(350)
+    st = state(pg)
+    check('검색으로 기존 병원 선택', st and st['histAddMode'] == 'existing' and st['histAddHospId'] == 'hosp-hanbit',
+          (st or {}).get('histAddHospId'))
+
+    # ---------- 확인 화면 수정 → 저장 (추가 AI 호출 0) ----------
+    pg.fill('#haTitle', '수정한 제목 · 재활 삭감 점검')
+    pg.fill('#haPoints', '병상 가동률 82%\n재활 삭감률 2.6%로 상승')
+    before = len(captured)
+    pg.click('[data-act="histadd-confirm-save"]')
+    pg.wait_for_timeout(500)
+    check('저장 시 추가 AI 호출 0', len(captured) == before, len(captured) - before)
+    st = state(pg)
+    check('저장 후 병원 상세로 이동', st and st['view'] == 'hospital' and st['hospital'] and
+          st['hospital']['id'] == 'hosp-hanbit', (st or {}).get('view'))
+    check('기록 1건 저장', st and st['histories'] == 1, (st or {}).get('histories'))
+    check('병원 수 그대로', st and st['hospitals'] == 1, (st or {}).get('hospitals'))
+    db = db_of(pg)
+    en = db['hospitals'][0]['history'][0]
+    check('기록 구조화 저장', en.get('title') == '수정한 제목 · 재활 삭감 점검' and bool(en.get('summary'))
+          and len(en.get('keyPoints') or []) == 2,
+          (en.get('title'), len(en.get('keyPoints') or [])))
+    check('원문 보존', '한빛정형외과 방문' in (en.get('raw') or ''), (en.get('raw') or '')[:24])
+    check('구분·날짜 저장', en.get('tag') == '점검' and en.get('date') == '2026-11-27',
+          (en.get('tag'), en.get('date')))
+    check('타임라인 제목·핵심 포인트', pg.locator('.hitem .hi-title').count() == 1 and
+          pg.locator('.hitem .hi-points li').count() == 2,
+          (pg.locator('.hitem .hi-title').count(), pg.locator('.hitem .hi-points li').count()))
+    check('타임라인 원문 접힘', pg.locator('.hitem details.orig').count() == 1)
+    pg.wait_for_timeout(2700)   # 토스트가 사라진 뒤 타임라인 카드를 촬영
+    pg.locator('.hitem').first.scroll_into_view_if_needed()
+    pg.wait_for_timeout(400)
+    pg.screenshot(path=os.path.join(OUT_DIR, 'live_hospital_detail.png'))
+    pg.go_back()
+    pg.wait_for_timeout(500)
+    check('뒤로: 병원 상세 → 병원 목록', (state(pg) or {}).get('view') == 'hospitals',
+          (state(pg) or {}).get('view'))
+
+    # ---------- 신규 병원 자동 생성 ----------
+    pg.click('.appbar [data-act="histadd-open"]')
+    pg.wait_for_timeout(350)
+    pg.fill('#haMemo', HADD_MEMO_NEW)
+    pg.click('[data-act="histadd-ai"]')
+    pg.wait_for_selector('[data-act="histadd-confirm-save"]', timeout=15000)
+    st = state(pg)
+    check('신규 병원 제안', st and st['histAddMode'] == 'new' and st['histAddName'] == '새빛요양병원',
+          (st or {}).get('histAddName'))
+    check('신규 병원 안내 문구(제안)', '신규 병원으로 추가' in pg.inner_text('.clarify') and
+          '새빛요양병원' in pg.inner_text('.clarify'))
+    check('제안 지역·병원 메모', pg.input_value('#haNewRegion') == '경기 수원' and
+          '120병상' in pg.input_value('#haNewNote'),
+          (pg.input_value('#haNewRegion'), pg.input_value('#haNewNote'))[:1])
+    pg.click('[data-act="histadd-confirm-save"]')
+    pg.wait_for_timeout(550)
+    st = state(pg)
+    check('신규 병원 자동 생성·저장', st and st['hospitals'] == 2 and st['histories'] == 2,
+          ((st or {}).get('hospitals'), (st or {}).get('histories')))
+    check('신규 병원 상세로 이동', pg.inner_text('h1') == '새빛요양병원', pg.inner_text('h1'))
+    db = db_of(pg)
+    new_hp = [h for h in db['hospitals'] if h['name'] == '새빛요양병원'][0]
+    check('신규 병원 정보 저장', new_hp.get('region') == '경기 수원' and len(new_hp['history']) == 1,
+          (new_hp.get('region'), len(new_hp['history'])))
+
+    # ---------- AI 없이 바로 저장 (기존 병원) ----------
+    pg.go_back()
+    pg.wait_for_timeout(500)
+    pg.click('.appbar [data-act="histadd-open"]')
+    pg.wait_for_timeout(350)
+    pg.click('[data-act="histadd-pick-toggle"]')
+    pg.wait_for_timeout(300)
+    pg.fill('#haSearch', '한빛')
+    pg.wait_for_timeout(1800)   # 앞 저장 토스트가 사라진 화면으로 촬영
+    pg.screenshot(path=os.path.join(OUT_DIR, 'live_histadd_pick.png'))
+    check('바로 저장: 병원 검색 목록', (state(pg) or {}).get('histAddVisible') == 1,
+          (state(pg) or {}).get('histAddVisible'))
+    pg.click('.hpick[data-hosp="hosp-hanbit"]')
+    pg.wait_for_timeout(350)
+    check('바로 저장: 기존 병원 선택', (state(pg) or {}).get('histAddMode') == 'existing',
+          (state(pg) or {}).get('histAddMode'))
+    pg.fill('#haMemo', '11월 27일 전화. 삭감 사유 코드표 공유받음.')
+    before = len(captured)
+    pg.click('[data-act="histadd-save"]')
+    pg.wait_for_timeout(500)
+    check('바로 저장: AI 호출 0', len(captured) == before, len(captured) - before)
+    st = state(pg)
+    check('바로 저장: 기록 누적', st and st['histories'] == 3 and st['hospitals'] == 2,
+          ((st or {}).get('histories'), (st or {}).get('hospitals')))
+    check('바로 저장: 병원 상세', pg.inner_text('h1') == HADD_HOSP, pg.inner_text('h1'))
+
+    # ---------- AI 없이 바로 저장 (검색어로 신규 병원) ----------
+    pg.go_back()
+    pg.wait_for_timeout(500)
+    pg.click('.appbar [data-act="histadd-open"]')
+    pg.wait_for_timeout(350)
+    pg.click('[data-act="histadd-pick-toggle"]')
+    pg.wait_for_timeout(300)
+    pg.fill('#haSearch', '가람한의원')
+    pg.wait_for_timeout(250)
+    check('신규 추가 버튼에 검색어 반영', '가람한의원' in pg.inner_text('#haNewFromSearch'),
+          pg.inner_text('#haNewFromSearch'))
+    pg.click('#haNewFromSearch')
+    pg.wait_for_timeout(350)
+    st = state(pg)
+    check('검색어로 새 병원 모드', st and st['histAddMode'] == 'new' and st['histAddName'] == '가람한의원',
+          (st or {}).get('histAddName'))
+    pg.fill('#haMemo', '12월 1일 가람한의원 방문. 한방 검진 패키지 상담.')
+    pg.click('[data-act="histadd-save"]')
+    pg.wait_for_timeout(500)
+    st = state(pg)
+    check('바로 저장: 신규 병원 생성', st and st['hospitals'] == 3 and st['histories'] == 4,
+          ((st or {}).get('hospitals'), (st or {}).get('histories')))
+    check('바로 저장: 신규 병원 상세', pg.inner_text('h1') == '가람한의원', pg.inner_text('h1'))
+
+    # ---------- 뒤로가기 ----------
+    pg.go_back()
+    pg.wait_for_timeout(500)
+    pg.click('.appbar [data-act="histadd-open"]')
+    pg.wait_for_timeout(350)
+    pg.go_back()
+    pg.wait_for_timeout(500)
+    check('뒤로: 히스토리 추가 → 병원 목록', (state(pg) or {}).get('view') == 'hospitals',
+          (state(pg) or {}).get('view'))
+    pg.click('.appbar [data-act="histadd-open"]')
+    pg.wait_for_timeout(350)
+    pg.fill('#haMemo', HADD_MEMO_MATCH)
+    pg.click('[data-act="histadd-ai"]')
+    pg.wait_for_selector('[data-act="histadd-confirm-save"]', timeout=15000)
+    pg.go_back()
+    pg.wait_for_timeout(600)
+    st = state(pg)
+    check('뒤로: 확인 화면 → 메모 화면', st and st['view'] == 'histadd' and st['histAddStage'] == 'form',
+          (st and st['view'], st and st['histAddStage']))
+    check('뒤로: 적은 메모 유지', pg.input_value('#haMemo').startswith('11월 27일 한빛'),
+          pg.input_value('#haMemo')[:20])
+    check('막 메모 화면에 할 일 UI 없음', '할 일' not in pg.inner_text('.screen'))
+    check('막 메모 구간 페이지 예외 0', len(errs) == 0, errs[:2])
+    ctx.close()
+
+
+# ============================================================
 #  안드로이드 뒤로가기
 # ============================================================
 def run_nav_section(browser):
@@ -1137,7 +1461,7 @@ def run_pwa_section(browser):
     sw = pg.evaluate("async () => { const r = await navigator.serviceWorker.ready; return !!r.active; }")
     check('서비스 워커 활성', sw is True, sw)
     cache_names = pg.evaluate("async () => await caches.keys()")
-    check('서비스 워커 캐시 버전 hms-v2.1.0', any(c == 'hms-v2.1.0' for c in cache_names), cache_names)
+    check('서비스 워커 캐시 버전 hms-v2.2.0', any(c == 'hms-v2.2.0' for c in cache_names), cache_names)
     ctx.set_offline(True)
     pg.reload(wait_until='domcontentloaded')
     pg.wait_for_timeout(900)
@@ -1154,7 +1478,7 @@ def run_pwa_section(browser):
     dl.value.save_as(path)
     payload = json.load(open(path, encoding='utf-8'))
     check('평문 백업 data.decks', isinstance(payload.get('data', {}).get('decks'), list))
-    check('평문 백업 appVersion 2.1.0', payload.get('appVersion') == '2.1.0', payload.get('appVersion'))
+    check('평문 백업 appVersion 2.2.0', payload.get('appVersion') == '2.2.0', payload.get('appVersion'))
     check('PWA 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 

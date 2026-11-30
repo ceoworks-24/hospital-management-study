@@ -6,7 +6,32 @@
 - **저장소**: https://github.com/ceoworks-24/hospital-management-study
 - 화면 기준: 390 × 844 (Galaxy S23+). 데스크톱에서는 중앙 모바일 프레임으로 표시됩니다.
 - 외부 CDN·폰트·이미지 의존성 없음. 정적 파일만으로 동작합니다.
-- 현재 버전 **2.1.0** (서비스 워커 캐시 `hms-v2.1.0`)
+- 현재 버전 **2.2.0** (서비스 워커 캐시 `hms-v2.2.0`)
+
+## v2.2.0에서 달라진 점 — 병원 막 메모를 AI가 병원별로 구조화해 축적
+
+요청: **"병원도 막 메모 넣더라도 알아서 병원별로 구조화해서 축적해줘 / 1 기존 병원 검색 후 선택 / 2 없을시 신규 병원으로 추가"**
+
+1. **`병원` 탭 상단 [+ 히스토리 추가]** (앱바 `+` · 본문 버튼)
+   - 병원을 미리 정하지 않고 **막 적은 메모를 그대로 붙여넣는 화면**입니다. 기존의 `새 병원` 등록과 병원 상세 안의 기록 추가는 그대로 있습니다.
+   - 화면 아래에 **병원 선택 카드**가 있어, AI 없이 저장할 때도 [기존 병원 검색]이나 [새 병원으로 추가]를 먼저 고를 수 있습니다.
+
+2. **AI 정리 1회 — 병원 매칭 + 구조화**
+   - [AI로 정리해 보기]를 누르면 Gemini 호출 **1번**(22초 타임아웃 · `thinkingBudget: 0` · 503 우회)으로,
+     - 등록된 병원 목록(`hospitals`)을 프롬프트에 넣고 **가장 맞는 기존 병원 `matchedHospitalId`**를 찾거나,
+       목록에 없으면 **신규 병원**(`isNewHospital`, `suggestedHospitalName`, `suggestedHospitalRegion`, `suggestedHospitalNote`)으로 제안하고,
+     - 메모를 **날짜 `date` · 구분 `kind`(미팅/이슈/점검/과제/기타) · 제목 `title` · 구조화 요약 `summary` · 핵심 포인트 `keyPoints[]`**로 정리합니다.
+   - 메모에 병원명이 없으면 이름을 지어내지 않고 빈 값으로 두고, 확인 화면에서 직접 적도록 안내합니다.
+
+3. **확인 화면에서 직접 선택·수정 (2단계 확인 흐름)**
+   - **1. 기존 병원 검색 후 선택**: 병원명·메모·태그로 검색되는 목록에서 눌러 바꿉니다. AI가 매칭한 병원이 기본 선택됩니다.
+   - **2. 없을 시 신규 병원으로 추가**: [새 병원으로 추가] 토글, 또는 검색 결과가 없을 때 **`+ '검색어' 새 병원으로 추가`** 버튼으로 새 병원명·지역·병원 메모를 적습니다.
+   - 날짜·구분·제목·요약·핵심 포인트도 고칠 수 있고, **[병원 히스토리에 저장]** 은 **추가 AI 호출 없이** (신규면 병원을 만든 뒤) 그 병원 타임라인에 쌓고 병원 상세로 이동합니다.
+   - AI 없이 **[바로 저장]** 도 병원을 고르거나 새 병원명을 적은 뒤 바로 쌓습니다(병원을 안 고르면 안내).
+
+4. **기록 카드도 구조화 표시** — 타임라인 카드에 구분·날짜와 함께 **제목 · 요약 · 핵심 포인트 불릿**이 보이고, **원문 메모는 접어서** 보관합니다(검색에도 포함).
+
+5. **그대로 유지** — 병원 탭의 할 일(To-Do) UI 없는 원칙, 병원 상세의 기존 기록 추가·AI 정리·바로 저장, 보안 4종(PIN · 암호화 백업 · 외부 전송 차단 · 민감정보 마스킹), 안드로이드 뒤로가기(새 화면 포함), 전체 지식 다운로드, 복습 문제 수 선택, 데이터·백업 호환.
 
 ## v2.1.0에서 달라진 점 — 복습 문제 수 선택 · 전체 지식 다운로드
 
@@ -83,9 +108,11 @@
 - **외부 전송 차단(완전 오프라인)**: Gemini 호출 진입부와 `fetch` 래퍼에서 외부 도메인 요청 거부. AI 없이 저장 · 로컬 복습은 그대로.
 - **민감정보 마스킹**: 병원명 · 담당자 · 전화 · 이메일 · 사업자번호를 표시 단계에서만 `*`로 가립니다.
 
-### 5. 병원별 히스토리 (v1.4.0 → v1.5.1)
+### 5. 병원별 히스토리 (v1.4.0 → v1.5.1 → v2.2.0)
 - `병원` 탭에서 클라이언트 병원을 등록하고 방문 · 미팅 · 이슈 · 점검 · 과제 기록을 타임라인으로 쌓습니다.
-- `바로 저장`과 `AI로 정리 후 저장`(날짜 · 구분 · 핵심 요약 확인 화면) 두 가지.
+- **막 메모**(v2.2.0): 병원 구분 없이 메모를 붙여넣으면 AI가 **기존 병원을 찾아 연결**하거나 **신규 병원으로 제안**하고,
+  날짜 · 구분 · 제목 · 요약 · 핵심 포인트로 정리합니다. 확인 화면에서 병원 검색·선택 또는 새 병원명 입력 후 저장합니다.
+- 병원 상세에서 `바로 저장`과 `AI로 정리 후 저장`(날짜 · 구분 · 핵심 요약 확인 화면) 두 가지도 그대로.
 - 할 일(To-Do) UI는 없습니다(기록 · 축적 · 조회 중심).
 
 ### 6. 통계 · 백업 · PWA
@@ -100,7 +127,7 @@ index.html              앱 셸 (뷰는 JS가 렌더링)
 assets/style.css        화이트/슬레이트 + 인디고 디자인 시스템
 assets/app.js           화면 · 지식 허브 · 복습 출제 · Gemini 호출 · 간격 반복 · 보안 · 백업
 manifest.webmanifest    PWA 매니페스트 (name/short_name: 병원경영스터디)
-sw.js                   서비스 워커 (hms-v2.1.0 캐시)
+sw.js                   서비스 워커 (hms-v2.2.0 캐시)
 icons/                  아이콘 (192/512/180/maskable/SVG)
 tools/make_icons.py     아이콘 생성 스크립트
 tools/verify_live.py    라이브 URL Playwright 검증 스크립트
@@ -123,8 +150,10 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
                   "origin": "review|local|memo|variant", "angle": "수치·기준 확인" }]
   }],
   "srs": { "q:deckId:quizId": { "due": "YYYY-MM-DD", "interval": 7, "reps": 2, "ok": 2, "ng": 0 } },
-  "hospitals": [{ "id": "hosp-…", "name": "…", "dept": "…", "contact": "…", "tags": ["…"], "memo": "…",
-                  "history": [{ "id": "hist-…", "date": "YYYY-MM-DD", "tag": "미팅|이슈|점검|과제|기타", "body": "…", "source": "direct|ai" }] }],
+  "hospitals": [{ "id": "hosp-…", "name": "…", "dept": "…", "region": "…", "contact": "…", "tags": ["…"], "memo": "…",
+                  "history": [{ "id": "hist-…", "date": "YYYY-MM-DD", "tag": "미팅|이슈|점검|과제|기타",
+                                "title": "제목(선택)", "summary": "구조화 요약(선택)", "keyPoints": ["…"],
+                                "raw": "붙여넣은 원문(선택)", "body": "카드 본문", "source": "direct|ai" }] }],
   "log": [{ "ts": 0, "key": "…", "kind": "card|ox|mc|blank|scenario|note", "rating": "again|hard|easy" }],
   "daily": { "YYYY-MM-DD": { "done": 12, "correct": 9, "total": 11 } }
 }
@@ -132,6 +161,7 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
 
 - 노트의 `lines`는 빈칸 학습용 문장이고, 없으면 `keyPoints`에서 수치·기간 토큰을 자동으로 `{{ }}`로 감싸 보여 줍니다.
 - 복습 문항은 `noteId`로 근거 노트를 가리키고, `origin`이 `review`(AI)·`local`(오프라인)입니다.
+- 병원 기록의 `title`·`summary`·`keyPoints`·`raw`(원문)는 v2.2.0 막 메모 기록용입니다. 없으면 `body`만으로 보이고, 구버전 기록·백업은 그대로 읽힙니다.
 - 기존 v1.x 노트(`lines`만 있음)·카드·퀴즈·백업은 그대로 읽고, 없으면 빈 배열/빈 문자열로 정규화합니다. 스키마 버전은 2 그대로입니다.
 - 키: `c:` 카드, `q:` 퀴즈, `n:` 노트, `m:` 메모. API 키 `hms.gemini.key`, 설정 `hms.settings.v1`, PIN `hms.pin.v1`.
 
@@ -149,7 +179,12 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
 Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSchema · generationConfig**를 캡처해 검사합니다.
 
-- 앱 이름 · 버전 2.1.0 · 서비스 워커 `hms-v2.1.0` 캐시
+- 앱 이름 · 버전 2.2.0 · 서비스 워커 `hms-v2.2.0` 캐시
+- 병원 막 메모(v2.2.0): 앱바 `+`·본문 버튼 진입 · AI 호출 1회 · 프롬프트에 등록 병원 목록/원문/지어내기 금지 ·
+  스키마(병원 매칭·신규 5필드 + 날짜·구분·제목·요약·핵심 포인트) · `thinkingBudget: 0`
+- 기존 병원 매칭 → 확인 화면 미리보기 · 병원 검색 필터·선택 · 새 병원 토글·이름/지역/메모 · 제목·핵심 포인트 수정
+- [병원 히스토리에 저장] 추가 AI 호출 0 · 구조화 저장(title/summary/keyPoints/raw) · 병원 상세 이동 · 뒤로가기
+- 신규 병원 제안 → 병원 자동 생성·저장 / AI 없이 바로 저장(기존 선택·검색어로 신규) / 미선택·빈 메모 안내
 - 하단 탭 4개(홈 · 지식 · 병원 · 통계), 390px 균등 폭, 가로 넘침 없음
 - 지식 추가: **AI 호출 1회**, 스키마에 카드·퀴즈 없음, `thinkingBudget: 0` 전송, 문제 생성 금지 프롬프트,
   확인 화면 수정 → **저장 시 추가 호출 0**, 카드·퀴즈 미생성, 원문·요약·핵심 포인트 저장
@@ -167,7 +202,7 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSch
 
 **2026-11-30 라이브 검증: 213 / 213 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `23cd870`). 로컬 서버에서도 같은 213개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다.
 
-검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
+검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
 ```bash
 python3 tools/verify_live.py                 # 라이브 URL
