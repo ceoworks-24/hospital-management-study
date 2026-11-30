@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""병원경영스터디 라이브 검증 v2.2.2 — Playwright(Chromium) 390×844 모바일 뷰포트.
+"""병원경영스터디 라이브 검증 v2.2.3 — Playwright(Chromium) 390×844 모바일 뷰포트.
 
 사용법:
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v2.2.2 — responseSchema 제거 · 간결 JSON 지시 · 타임아웃 25초)
-- 기본 모델 gemini-2.5-flash-lite · 단일 시도 타임아웃 25초(15·20문항 35초) · 모델 순위 flash-lite → 2.0-flash → 2.5-flash
+검증 범위 (v2.2.3 — Gemini 3.x thinking 끄기 · 최신 모델 우선순위)
+- 키에서 확인된 모델(dynamicModels)이 있으면 그중 3.x 최신 flash-lite → flash 순으로 앞세우고, 2.5 구형은 그 뒤로(확인된 모델 우선)
+- 3.8-flash·3.1-flash-lite·flash-lite-latest 등 gemini 2.5·3.x flash 계열에 thinkingConfig.thinkingBudget 0 전송(pro·transcribe·customtools 제외)
+- 연결 테스트(probeGenerate)의 8토큰 generateContent에도 thinkingBudget 0 · thinking 거절(400) 시 빼고 재시도
+- 기본 모델(gemini-2.5-flash-lite)이 키에 없거나 느리면(404·타임아웃) models.list를 받아 확인된 최신 flash-lite/flash로 자동 전환·저장
+- 성우 님이 고른 3.x 모델은 자동 전환이나 hms.model.v221 마이그레이션으로 2.5로 되돌리지 않음
+- models.list에서 transcribe·customtools 같은 특수 용도 모델 제외
+- 기본 모델 gemini-2.5-flash-lite · 단일 시도 타임아웃 25초(15·20문항 35초) · 모델 순위 flash-lite → 2.5-flash → latest/3.x 별칭
 - AI 요청에 responseSchema 없음 · responseMimeType application/json · 프롬프트에 필드·타입·enum JSON 지시
-- 연결 테스트: GET 확인 + 가벼운 generateContent로 생성 경로·응답 시간(초) 표시
-- 첫 모델 응답 지연(AbortError) → 다음 빠른 모델(gemini-2.0-flash)로 자동 우회 성공 · "응답이 지연되어 빠른 모델" 안내 토스트
+- 첫 모델 응답 지연(AbortError) → 다음 빠른 모델(gemini-2.5-flash)로 자동 우회 성공 · "응답이 지연되어 빠른 모델" 안내 토스트
 - 모든 모델 지연 → 최대 3회 시도 후 한국어 안내 · 입력 화면 유지
 - 예전 기본 모델(gemini-2.5-flash)이 저장돼 있으면 앱을 열 때 더 빠른 기본 모델로 한 번만 이동 · 이전 모델은 목록에 유지
 - 기존 v2.2.0 병원 막 메모 매칭 · v2.1.0 복습 문제 수 · v2.0.0 지식 허브 · 보안 4종 · 안드로이드 뒤로가기 · 백업 호환 · PWA 오프라인
@@ -225,6 +230,71 @@ HADD_AI_NEW = {
         '야간 근무표 개편을 요청받았다.'
     ],
 }
+
+# v2.2.3 — 원문 디테일 누락 방지 검증용: 기본정보를 [항목명] 형식으로 12개 모두 담은 응답
+DETAIL_MEMO = (
+    '11월 28일 서울안심치과 방문. 위치는 경기도 시흥시 신천역 6번출구 도보 3분. 2025년 12월 개원. '
+    '원장 3인(이창희·박민정·주우찬). 직원 10명(26년 6월) → 19명(26년 11월). '
+    '진료시간 평일 09:00~18:30, 토요일 09:00~13:00, 점심 13:00~14:00. 동행 이규연 차장. '
+    '월 매출 1.8억 원, 임플란트 비중 42%, 상담 전환율 31%. 다음 달부터 야간 진료(화·목 21:00까지). '
+    '인력 채용 3명 진행 중.'
+)
+DETAIL_POINTS = [
+    '[방문] 2026-11-28 서울안심치과 방문, 동행 이규연 차장',
+    '[위치] 경기도 시흥시 신천역 6번출구 도보 3분',
+    '[개원] 2025년 12월',
+    '[인력] 원장 3인(이창희·박민정·주우찬)',
+    '[인력] 직원 10명(26년 6월) → 19명(26년 11월)',
+    '[진료시간] 평일 09:00~18:30, 토요일 09:00~13:00',
+    '[진료시간] 점심 13:00~14:00',
+    '[매출] 월 1.8억 원',
+    '[매출] 임플란트 비중 42%',
+    '[지표] 상담 전환율 31%',
+    '[일정] 다음 달부터 야간 진료(화·목 21:00까지)',
+    '[과제] 인력 채용 3명 진행 중',
+]
+HADD_AI_DETAIL = {
+    'matchedHospitalId': '',
+    'isNewHospital': True,
+    'suggestedHospitalName': '서울안심치과',
+    'suggestedHospitalRegion': '경기 시흥',
+    'suggestedHospitalNote': '경기 시흥(신천역 6번출구) · 2025년 12월 개원 · 원장 3인 · 직원 19명 · 평일 09:00~18:30',
+    'date': '2026-11-28',
+    'kind': '미팅',
+    'title': '서울안심치과 방문·기본정보 파악',
+    'summary': (
+        '11월 28일 서울안심치과(경기 시흥, 신천역 6번출구 도보 3분)를 이규연 차장과 방문했습니다. '
+        '2025년 12월 개원한 치과로 원장 3인(이창희·박민정·주우찬), 직원은 26년 6월 10명에서 26년 11월 19명으로 늘었습니다. '
+        '평일 09:00~18:30·토요일 09:00~13:00 진료, 월 매출 1.8억 원에 임플란트 비중 42%, 상담 전환율 31%입니다. '
+        '다음 달부터 화·목 야간 진료를 21:00까지 시작하고 인력 3명을 채용 중입니다.'
+    ),
+    'keyPoints': DETAIL_POINTS,
+}
+STUDY_DETAIL = {
+    'categoryMode': 'new',
+    'categoryId': '',
+    'title': '서울안심치과 기본정보',
+    'memoTitle': '서울안심치과 방문 메모',
+    'summary': '경기 시흥 치과로 2025년 12월 개원, 원장 3인·직원 19명, 월 매출 1.8억 원이다.',
+    'understoodSummary': (
+        '서울안심치과 방문 메모로 이해했습니다. 위치·개원 시기·인력·진료시간·매출·전환율·야간 진료 계획을 모두 담았습니다.'
+    ),
+    'clarificationQuestion': '',
+    'notes': [
+        {
+            'title': '병원 기본정보',
+            'summary': '경기 시흥(신천역 6번출구) 2025년 12월 개원, 원장 3인, 직원 19명.',
+            'keyPoints': DETAIL_POINTS[:7],
+            'sourceQuote': '위치는 경기도 시흥시 신천역 6번출구 도보 3분. 2025년 12월 개원.'
+        },
+        {
+            'title': '매출·진료 계획',
+            'summary': '월 매출 1.8억 원, 임플란트 42%, 전환율 31%, 야간 진료·채용 진행.',
+            'keyPoints': DETAIL_POINTS[7:],
+            'sourceQuote': '월 매출 1.8억 원, 임플란트 비중 42%, 상담 전환율 31%.'
+        }
+    ]
+}
 HADD_DB = {
     'version': 2, 'decks': [],
     'hospitals': [{
@@ -240,7 +310,13 @@ captured = []          # {prompt, schema, config} — Gemini로 전송된 요청
 category_id = {'value': ''}
 review_note_ids = {'value': []}
 timeout_state = {'delay': 0.0, 'reject_thinking': False, 'congestion': 0, 'mode': 'normal',
-                 'hang_models': [], 'hang_all': False}
+                 'hang_models': [], 'hang_all': False, 'missing_models': []}
+# v2.2.3 — 이 키에서 확인되는 모델 목록을 흉내 낼 때 씁니다(비어 있으면 기존처럼 모델 목록 없는 응답).
+models_state = {'list': []}
+KEY_MODELS = ['gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash',
+              'gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest',
+              'gemini-2.5-flash-lite', 'gemini-2.5-pro',
+              'gemini-3.1-flash-customtools', 'gemini-3.1-flash-transcribe']
 hung = []              # 응답을 일부러 보류해 앱 타임아웃을 만든 요청들
 review_seq = {'n': 0}
 raw_calls = []         # (model, body) for low-level checks
@@ -299,6 +375,8 @@ def prompt_of(body):
 
 def study_response(prompt):
     m = re.search(r'id: (deck-[A-Za-z0-9_\-]+)', prompt)
+    if '서울안심치과' in prompt:
+        return json.loads(json.dumps(STUDY_DETAIL))
     if '두 번째 메모' in prompt:
         resp = json.loads(json.dumps(STUDY_2))
         resp['categoryId'] = m.group(1) if m else category_id['value']
@@ -338,6 +416,8 @@ def hist_add_response(prompt):
     """[붙여넣은 막 메모] 페이로드 — 실제 AI처럼 목록에서 병원을 찾거나 신규 병원을 제안합니다."""
     rows = re.findall(r'- (hosp-[A-Za-z0-9_\-]+) \| ([^|\n]+)', prompt)
     memo = prompt.split('[붙여넣은 막 메모]')[-1]
+    if '서울안심치과' in memo:
+        return json.loads(json.dumps(HADD_AI_DETAIL))
     if '새빛' in memo:
         return json.loads(json.dumps(HADD_AI_NEW))
     if '한빛' in memo:
@@ -371,6 +451,12 @@ def handle_gemini(route):
         if timeout_state['hang_all'] or model in timeout_state['hang_models']:
             hung.append(route)
             return
+        # v2.2.3 — 이 키에 없는 모델(404) 재현
+        if model in timeout_state['missing_models']:
+            body = {'error': {'code': 404, 'status': 'NOT_FOUND',
+                              'message': 'models/%s is not found for API version v1beta' % model}}
+            route.fulfill(status=404, headers=headers, body=json.dumps(body))
+            return
         if timeout_state['delay']:
             time.sleep(timeout_state['delay'])
         if timeout_state['congestion'] > 0:
@@ -392,8 +478,13 @@ def handle_gemini(route):
                                 'finishReason': 'STOP'}]}
         route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
     else:
-        route.fulfill(status=200, headers=headers,
-                      body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
+        # v2.2.3: models_state['list']가 있으면 실제 키처럼 모델 목록을 돌려줍니다(특수 용도 모델 필터 확인용 포함).
+        if models_state['list']:
+            body = {'models': [{'name': 'models/' + m, 'displayName': m,
+                                'supportedGenerationMethods': ['generateContent']} for m in models_state['list']]}
+        else:
+            body = {'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}
+        route.fulfill(status=200, headers=headers, body=json.dumps(body))
 
 
 def new_page(browser, handler=handle_gemini, clear=True):
@@ -481,7 +572,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 2.2.2', '2.2.2' in pg.inner_text('.screen'))
+        check('버전 표시 2.2.3', '2.2.3' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(300)
@@ -498,6 +589,10 @@ def main():
         check('연결 테스트: 응답 시간 표시', re.search(r'생성 \d+\.\d초', toast_txt) is not None, toast_txt)
         check('연결 테스트: 생성 호출에 responseSchema 없음',
               bool(raw_calls) and 'responseSchema' not in raw_calls[-1]['config'], raw_calls[-1]['config'] if raw_calls else None)
+        # v2.2.3: 연결 테스트의 8토큰 generateContent에도 thinkingBudget 0(켜 두면 8토큰을 다 써 빈 응답이 됨)
+        check('연결 테스트: thinkingBudget 0 전송',
+              bool(raw_calls) and (raw_calls[-1]['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0,
+              raw_calls[-1]['config'] if raw_calls else None)
 
         # ---------- 3. 지식 추가: AI 1회 호출 ----------
         go_home(pg)
@@ -522,6 +617,13 @@ def main():
         check('프롬프트: 원문 포함', '11월 4주 주간 운영회의 메모' in sprompt and '삭감률이 2.1%' in sprompt)
         check('프롬프트: 지식 노트 지시', 'keyPoints' in sprompt and 'sourceQuote' in sprompt)
         check('프롬프트: JSON 형식 지시', '"categoryMode"' in sprompt and '"notes"' in sprompt and 'JSON' in sprompt)
+        # v2.2.3: HM5M(병원경영표준 5모델) 참고 기준 · 원문 디테일 누락 금지
+        check('프롬프트: HM5M 참고 기준 포함', 'HM5M' in sprompt and '병원경영표준 5모델' in sprompt, sprompt[:60])
+        check('프롬프트: HM5M 5모듈 모두 포함',
+              all(k in sprompt for k in ('Vision', 'Marketing', 'CRM', 'HR', 'CS')), sprompt[:60])
+        check('프롬프트: HM5M은 분류 관점으로만 지시', '분류·구조화 관점으로만' in sprompt and '만들어 넣지 마세요' in sprompt)
+        check('프롬프트: 누락 없이 구조화 지시', '[누락 금지' in sprompt and '누락 없이' in sprompt and '[항목명] 내용' in sprompt,
+              sprompt[:60])
         check('스키마 제거: responseSchema 미전송', 'responseSchema' not in sconf, sconf)
         check('thinkingBudget 0 전송(2.5 Flash)', sconf.get('thinkingConfig', {}).get('thinkingBudget') == 0, sconf.get('thinkingConfig'))
         check('JSON 응답 모드', sconf.get('responseMimeType') == 'application/json')
@@ -671,7 +773,7 @@ def main():
               doc_dl.suggested_filename)
         doc_text = open(doc_dl.path(), encoding='utf-8').read()
         check('.doc: Word HTML 형식', '<html' in doc_text and 'urn:schemas-microsoft-com:office:word' in doc_text)
-        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.2' in doc_text and '카테고리 2개' in doc_text)
+        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.3' in doc_text and '카테고리 2개' in doc_text)
         deck_titles = [d['title'] for d in db_of(pg)['decks']]
         check('.doc: 카테고리 제목(h2)', len(deck_titles) == 2 and all(('<h2>' + t + '</h2>') in doc_text for t in deck_titles), deck_titles)
         check('.doc: 노트 제목(h3)', '수정된 지식 노트' in doc_text)
@@ -867,25 +969,33 @@ def main():
         check('thinkingConfig 거절 후 정상 확인 화면', (state(pg) or {}).get('addStage') == 'confirm')
         timeout_state['reject_thinking'] = False
 
-        # ---------- 8. v2.2.2 기본 모델·타임아웃·빠른 모델 순위 ----------
+        # ---------- 8. v2.2.3 기본 모델·타임아웃·빠른 모델 순위 ----------
         st = state(pg)
         check('기본 모델 2.5-flash-lite', (st or {}).get('model') == 'gemini-2.5-flash-lite', (st or {}).get('model'))
         check('기본 타임아웃 25초', (st or {}).get('aiTimeout') == 25000, (st or {}).get('aiTimeout'))
-        check('모델 순위: flash-lite → 2.0-flash', ((st or {}).get('modelOptions') or [])[:2] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+        STATIC_ORDER = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-flash-lite-latest',
+                        'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest', 'gemini-2.5-pro']
+        check('모델 순위(키 목록 전): flash-lite → 2.5-flash → latest/3.x', ((st or {}).get('modelOptions') or [])[:3] == STATIC_ORDER[:3],
               ((st or {}).get('modelOptions') or [])[:4])
-        check('모델 순위: 다음은 2.5-flash', ((st or {}).get('modelOptions') or [])[:3] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'],
+        check('모델 순위(키 목록 전): 전체 7개', ((st or {}).get('modelOptions') or []) == STATIC_ORDER,
               ((st or {}).get('modelOptions') or [])[:4])
+        check('2.0-flash는 정적 후보에서 제외(404)', 'gemini-2.0-flash' not in ((st or {}).get('modelOptions') or []),
+              ((st or {}).get('modelOptions') or [])[:6])
+        check('thinking 끄는 대상: 3.8-flash·3.1-flash-lite·latest·2.5 flash',
+              ((st or {}).get('noThinkingModels') or []) == ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest',
+                                                          'gemini-flash-latest', 'gemini-2.5-flash-lite', 'gemini-2.5-flash'],
+              (st or {}).get('noThinkingModels'))
         open_settings(pg)
         opts = pg.eval_on_selector_all('select[data-bind="model"] option', 'els => els.map(e => e.textContent)')
         check('설정: 기본 모델에 권장·가장 빠름 표시', bool(opts) and opts[0].startswith('gemini-2.5-flash-lite') and '권장' in opts[0] and '가장 빠름' in opts[0], opts[:3])
-        check('설정: 다음 모델에 빠른 응답 표시', len(opts) > 1 and opts[1].startswith('gemini-2.0-flash') and '빠른 응답' in opts[1], opts[:3])
+        check('설정: 다음 모델에 빠른 응답 표시', len(opts) > 1 and opts[1].startswith('gemini-2.5-flash') and '빠른 응답' in opts[1], opts[:3])
         check('설정: 선택된 모델', pg.eval_on_selector('select[data-bind="model"]', 'e => e.value') == 'gemini-2.5-flash-lite',
               pg.eval_on_selector('select[data-bind="model"]', 'e => e.value'))
         check('설정: 자동 우회 안내', '자동 우회' in pg.inner_text('#modelNote'), pg.inner_text('#modelNote')[:60])
         pg.screenshot(path=os.path.join(OUT_DIR, 'live_ai_settings.png'))
         go_home(pg)
 
-        # ---------- 8a. 첫 모델 타임아웃 → 다음 빠른 모델(gemini-2.0-flash) 자동 우회 ----------
+        # ---------- 8a. 첫 모델 타임아웃 → 다음 빠른 모델(gemini-2.5-flash) 자동 우회 ----------
         pg.evaluate('() => window.HMS.setAiTimeout(600)')
         timeout_state['hang_models'] = ['gemini-2.5-flash-lite']   # 첫 모델만 응답을 보류
         raw_calls.clear()
@@ -900,11 +1010,11 @@ def main():
         check('타임아웃 우회: 확인 화면 도달', (st or {}).get('addStage') == 'confirm', (st or {}).get('addStage'))
         check('타임아웃 우회: 두 모델 시도', len(raw_calls) == 2, [r['model'] for r in raw_calls])
         check('타임아웃 우회: 첫 모델은 flash-lite', bool(raw_calls) and raw_calls[0]['model'] == 'gemini-2.5-flash-lite', [r['model'] for r in raw_calls])
-        check('타임아웃 우회: 다음 빠른 모델 2.0-flash로 성공', len(raw_calls) > 1 and raw_calls[1]['model'] == 'gemini-2.0-flash', [r['model'] for r in raw_calls])
+        check('타임아웃 우회: 다음 빠른 모델 2.5-flash로 성공', len(raw_calls) > 1 and raw_calls[1]['model'] == 'gemini-2.5-flash', [r['model'] for r in raw_calls])
         check('타임아웃 우회: 설정 모델은 그대로', pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model") == 'gemini-2.5-flash-lite',
               pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model"))
         pg.wait_for_function("() => /지연되어 빠른 모델/.test(window.HMS.getState().lastToast || '')", timeout=8000)
-        check('타임아웃 우회: 지연 안내 토스트', '지연되어 빠른 모델(gemini-2.0-flash)' in pg.evaluate('window.HMS.getState().lastToast'),
+        check('타임아웃 우회: 지연 안내 토스트', '지연되어 빠른 모델(gemini-2.5-flash)' in pg.evaluate('window.HMS.getState().lastToast'),
               pg.evaluate('window.HMS.getState().lastToast'))
         timeout_state['hang_models'] = []
         go_home(pg)
@@ -938,6 +1048,145 @@ def main():
         check('이전 모델 이동 안내', '바꿔 두었어요' in (st or {}).get('modelNotice', '') and 'gemini-2.5-flash-lite' in (st or {}).get('modelNotice', ''),
               (st or {}).get('modelNotice'))
         check('이전 모델도 목록에 유지', 'gemini-2.5-flash' in ((st or {}).get('modelOptions') or []), ((st or {}).get('modelOptions') or [])[:4])
+
+        # ---------- 8d. v2.2.3 원문 디테일 누락 방지 — [항목명] 포인트를 개수 상한 없이 유지 ----------
+        go_home(pg)
+        open_add(pg)
+        pg.fill('#addText', DETAIL_MEMO)
+        pg.wait_for_timeout(150)
+        before_calls = len(captured)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+        check('상세 메모: AI 호출 1회', len(captured) - before_calls == 1, len(captured) - before_calls)
+        dprompt = captured[-1]['prompt']
+        check('지식 프롬프트: 누락 없이 구조화 지시', '누락 없이' in dprompt and '[누락 금지' in dprompt, dprompt[:80])
+        check('지식 프롬프트: [항목명] 형식 지시', '[항목명] 내용' in dprompt and '[위치]' in dprompt, dprompt[:80])
+        check('지식 프롬프트: 개수 제한 없음 지시', '개수 제한 없음' in dprompt)
+        kp_text = pg.eval_on_selector('[data-n="0.keyPoints"]', 'el => el.value')
+        kp_lines = [x for x in kp_text.split('\n') if x.strip()]
+        check('상세 메모: 핵심 포인트 7개 모두 유지(예전 6개 상한)', len(kp_lines) == 7, kp_lines)
+        kp2 = pg.eval_on_selector('[data-n="1.keyPoints"]', 'el => el.value')
+        kp2_lines = [x for x in kp2.split('\n') if x.strip()]
+        check('상세 메모: 두 번째 노트도 5개 유지', len(kp2_lines) == 5, kp2_lines)
+        all_lines = kp_lines + kp2_lines
+        check('상세 메모: 원문 수치·인명이 순서대로 남음',
+              any('[인력] 직원 10명' in x for x in all_lines) and any('[매출] 월 1.8억' in x for x in all_lines) and
+              any('[일정] 다음 달' in x for x in all_lines), all_lines[:3])
+        check('상세 메모: 전체 12개 항목 보존', len(all_lines) == len(DETAIL_POINTS), (len(all_lines), len(DETAIL_POINTS)))
+        pg.click('[data-act="save-knowledge"]')
+        pg.wait_for_timeout(400)
+        saved = db_of(pg)
+        got_points = []
+        for d in saved['decks']:
+            for n in d['notes']:
+                got_points.extend(n.get('keyPoints') or [])
+        check('상세 메모: 저장 후에도 12개 포인트 유지',
+              len([p for p in got_points if p in DETAIL_POINTS]) == len(DETAIL_POINTS), len(got_points))
+        check('상세 메모: 저장 후 카테고리 이름 반영', '서울안심치과 기본정보' in [d['title'] for d in saved['decks']],
+              [d['title'] for d in saved['decks']])
+        go_home(pg)
+
+        # ---------- 8c-2. 키에 3.x만 있는 환경: 3.8-flash 선택 → thinkingBudget 0 · 하위 모델로 덮어쓰기 없음 ----------
+        models_state['list'] = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest',
+                                'gemini-3.1-flash-customtools', 'gemini-3.1-flash-transcribe']
+        pg.evaluate("() => { const s = JSON.parse(localStorage.getItem('hms.settings.v1') || '{}'); s.model = 'gemini-2.5-flash-lite'; delete s.models; delete s.modelPicked; localStorage.setItem('hms.settings.v1', JSON.stringify(s)); }")
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(400)
+        open_settings(pg)
+        pg.select_option('select[data-bind="model"]', 'gemini-3.8-flash')
+        pg.wait_for_timeout(200)
+        check('3.x 선택: 설정 저장', (state(pg) or {}).get('model') == 'gemini-3.8-flash', (state(pg) or {}).get('model'))
+        raw_calls.clear()
+        go_home(pg)
+        open_add(pg)
+        pg.fill('#addText', MEMO_1)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+        check('3.x 선택: 호출 모델 gemini-3.8-flash', bool(raw_calls) and raw_calls[0]['model'] == 'gemini-3.8-flash',
+              [r['model'] for r in raw_calls])
+        check('3.x 선택: gemini-3.8-flash에 thinkingBudget 0',
+              bool(raw_calls) and (raw_calls[0]['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0,
+              raw_calls[0]['config'] if raw_calls else None)
+        check('3.x 선택: 한 번에 성공(하위 모델 우회 없음)', len(raw_calls) == 1, [r['model'] for r in raw_calls])
+        # 모델 목록을 불러와도 사용자가 고른 3.x는 그대로
+        open_settings(pg)
+        pg.click('[data-act="fetch-models"]')
+        pg.wait_for_timeout(600)
+        st = state(pg)
+        check('모델 목록: 3.x 선택 유지(하위 모델로 안 바뀜)', (st or {}).get('model') == 'gemini-3.8-flash', (st or {}).get('model'))
+        check('모델 목록: 확인된 모델 5개 표시(특수 용도 제외 3개)',
+              (st or {}).get('models') == ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'],
+              (st or {}).get('models'))
+        check('모델 목록: customtools·transcribe 제외',
+              'gemini-3.1-flash-customtools' not in ((st or {}).get('modelOptions') or []) and
+              'gemini-3.1-flash-transcribe' not in ((st or {}).get('modelOptions') or []),
+              (st or {}).get('modelOptions'))
+        check('모델 목록: 3.x가 2.5보다 앞', ((st or {}).get('modelOptions') or [])[:3] ==
+              ['gemini-flash-lite-latest', 'gemini-3.1-flash-lite', 'gemini-3.8-flash'], (st or {}).get('modelOptions'))
+        models_state['list'] = []
+        go_home(pg)
+        pg.wait_for_timeout(200)
+
+        # ---------- 8c-3. 기본 모델 404 → 모델 목록 확인 후 최신 flash-lite로 자동 전환·저장 ----------
+        models_state['list'] = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest']
+        pg.evaluate("() => { localStorage.setItem('hms.settings.v1', JSON.stringify({ model: 'gemini-2.5-flash-lite' })); }")
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(400)
+        timeout_state['missing_models'] = ['gemini-2.5-flash-lite']
+        raw_calls.clear()
+        go_home(pg)
+        open_add(pg)
+        pg.fill('#addText', MEMO_1)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=20000)
+        st = state(pg)
+        check('404 자동 전환: 확인 화면 도달', (st or {}).get('addStage') == 'confirm', (st or {}).get('addStage'))
+        check('404 자동 전환: 첫 호출은 기본 모델', bool(raw_calls) and raw_calls[0]['model'] == 'gemini-2.5-flash-lite',
+              [r['model'] for r in raw_calls])
+        check('404 자동 전환: 키에서 확인된 최신 flash-lite로 전환', (st or {}).get('model') == 'gemini-flash-lite-latest',
+              (st or {}).get('model'))
+        check('404 자동 전환: 두 번째 호출이 3.x', len(raw_calls) > 1 and raw_calls[1]['model'] == 'gemini-flash-lite-latest',
+              [r['model'] for r in raw_calls])
+        check('404 자동 전환: 3.x에 thinkingBudget 0',
+              len(raw_calls) > 1 and (raw_calls[1]['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0,
+              raw_calls[1]['config'] if len(raw_calls) > 1 else None)
+        check('404 자동 전환: 설정에도 저장',
+              pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model") == 'gemini-flash-lite-latest',
+              pg.evaluate("localStorage.getItem('hms.settings.v1')"))
+        check('404 자동 전환: 전환 안내', '자동으로 연결' in ((st or {}).get('modelNotice') or '') or '자동 연결' in ((st or {}).get('lastToast') or ''),
+              ((st or {}).get('modelNotice'), (st or {}).get('lastToast')))
+        timeout_state['missing_models'] = []
+
+        # ---------- 8c-4. 기본 모델 지연 → 모델 목록 확인 후 자동 전환·저장 (초기 상태) ----------
+        pg.evaluate("() => { localStorage.setItem('hms.settings.v1', JSON.stringify({ model: 'gemini-2.5-flash-lite' })); }")
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(400)
+        pg.evaluate('() => window.HMS.setAiTimeout(600)')
+        timeout_state['hang_models'] = ['gemini-2.5-flash-lite']
+        raw_calls.clear()
+        go_home(pg)
+        open_add(pg)
+        pg.fill('#addText', MEMO_1)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=20000)
+        st = state(pg)
+        check('지연 자동 전환: 기본 모델 지연 → 3.x로 완주', (st or {}).get('addStage') == 'confirm', (st or {}).get('addStage'))
+        check('지연 자동 전환: 설정 모델이 키에서 확인된 모델로 바뀜', (st or {}).get('model') == 'gemini-flash-lite-latest',
+              (st or {}).get('model'))
+        check('지연 자동 전환: 바뀐 모델이 저장됨',
+              pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model") == 'gemini-flash-lite-latest',
+              pg.evaluate("localStorage.getItem('hms.settings.v1')"))
+        check('지연 자동 전환: 3.x 호출에 thinkingBudget 0',
+              any(r['model'] == 'gemini-flash-lite-latest' and (r['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0
+                  for r in raw_calls), [(r['model'], r['config'].get('thinkingConfig')) for r in raw_calls])
+        timeout_state['hang_models'] = []
+        pg.evaluate('() => window.HMS.setAiTimeout(25000)')
+        models_state['list'] = []
+        go_home(pg)
+        pg.wait_for_timeout(1800)
 
         # ---------- 9. 503 혼잡 짧은 재시도·모델 우회 ----------
         timeout_state['congestion'] = 2
@@ -1224,6 +1473,10 @@ def run_hospital_section(browser):
     check('기록 프롬프트: date·tag·summary JSON 지시',
           '"date"' in hprompt and '"tag"' in hprompt and '"summary"' in hprompt, hprompt[:80])
     check('기록: responseSchema 미전송', 'responseSchema' not in captured[-1]['config'], captured[-1]['config'])
+    # v2.2.3: 원문 디테일을 버리지 않는 요약 지시
+    check('기록 프롬프트: 원문 디테일 누락 금지 지시', '빠짐없이' in hprompt and '정보가 줄어든' in hprompt, hprompt[:80])
+    check('기록 프롬프트: [항목명] 형식 안내', '[항목명] 내용' in hprompt)
+    check('기록 프롬프트: HM5M 태그 안내', 'HM5M' in hprompt and '[CRM]' in hprompt and '[Vision]' in hprompt, hprompt[:60])
     pg.click('[data-act="hist-ai-save"]')
     pg.wait_for_timeout(400)
     check('기록 AI 저장', (state(pg) or {}).get('histories') == 2)
@@ -1478,6 +1731,46 @@ def run_histadd_section(browser):
     check('뒤로: 적은 메모 유지', pg.input_value('#haMemo').startswith('11월 27일 한빛'),
           pg.input_value('#haMemo')[:20])
     check('막 메모 화면에 할 일 UI 없음', '할 일' not in pg.inner_text('.screen'))
+
+    # ---------- v2.2.3 원문 디테일 누락 방지 ----------
+    pg.fill('#haMemo', DETAIL_MEMO)
+    pg.wait_for_timeout(150)
+    before = len(captured)
+    pg.click('[data-act="histadd-ai"]')
+    pg.wait_for_selector('[data-act="histadd-confirm-save"]', timeout=15000)
+    check('상세 막 메모: AI 정리 호출 1회', len(captured) - before == 1, len(captured) - before)
+    hprompt = captured[-1]['prompt']
+    check('막 메모 프롬프트: 누락 없이 전부 추출 지시', '누락 없이 전부' in hprompt and '개수 제한은 없고' in hprompt, hprompt[:80])
+    check('막 메모 프롬프트: [항목명] 구조화 지시', '[항목명] 내용' in hprompt and '[위치]' in hprompt and '[인력]' in hprompt)
+    check('막 메모 프롬프트: HM5M 모듈 태그 지시',
+          'HM5M' in hprompt and all(k in hprompt for k in ('Vision', 'Marketing', 'CRM', 'HR', 'CS'))
+          and '[CRM]' in hprompt and '[Vision' in hprompt,
+          hprompt[:60])
+    check('막 메모 프롬프트: 기본정보 항목 예시(개원·진료시간·동행)',
+          '개원 시기' in hprompt and '진료시간' in hprompt and '동행자' in hprompt)
+    check('막 메모 프롬프트: suggestedHospitalNote 기본정보 지시',
+          'suggestedHospitalNote: 신규 병원이면 병원의 핵심 기본정보' in hprompt)
+    st = state(pg)
+    check('상세 막 메모: 핵심 포인트 12개 모두 유지(예전 8개 상한)', (st or {}).get('histAddPoints') == len(DETAIL_POINTS),
+          (st or {}).get('histAddPoints'))
+    ha = pg.eval_on_selector('#haPoints', 'el => el.value')
+    ha_lines = [x for x in ha.split('\n') if x.strip()]
+    check('상세 막 메모: 12개 항목이 편집긴에 그대로', len(ha_lines) == len(DETAIL_POINTS), ha_lines[:2])
+    check('상세 막 메모: 원문 인명·수치 보존',
+          any('이규연' in x for x in ha_lines) and any('1.8억' in x for x in ha_lines) and any('신천역 6번출구' in x for x in ha_lines),
+          ha_lines[:3])
+    check('상세 막 메모: 신규 병원 기본정보 요약',
+          '신천역 6번출구' in pg.input_value('#haNewNote'), pg.input_value('#haNewNote')[:50])
+    pg.click('[data-act="histadd-confirm-save"]')
+    pg.wait_for_timeout(600)
+    saved = db_of(pg)
+    hps = [h for h in saved.get('hospitals', []) if h['name'] == '서울안심치과']
+    check('상세 막 메모: 신규 병원 등록', len(hps) == 1, [h.get('name') for h in saved.get('hospitals', [])])
+    if hps:
+        ent = (hps[0].get('history') or [{}])[0]
+        check('상세 막 메모: 기록에 12개 포인트 저장', len(ent.get('keyPoints') or []) == len(DETAIL_POINTS),
+              len(ent.get('keyPoints') or []))
+        check('상세 막 메모: 병원 메모에 기본정보 요약', '신천역 6번출구' in (hps[0].get('memo') or ''), (hps[0].get('memo') or '')[:40])
     check('막 메모 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 
@@ -1529,7 +1822,7 @@ def run_pwa_section(browser):
     sw = pg.evaluate("async () => { const r = await navigator.serviceWorker.ready; return !!r.active; }")
     check('서비스 워커 활성', sw is True, sw)
     cache_names = pg.evaluate("async () => await caches.keys()")
-    check('서비스 워커 캐시 버전 hms-v2.2.2', any(c == 'hms-v2.2.2' for c in cache_names), cache_names)
+    check('서비스 워커 캐시 버전 hms-v2.2.3', any(c == 'hms-v2.2.3' for c in cache_names), cache_names)
     ctx.set_offline(True)
     pg.reload(wait_until='domcontentloaded')
     pg.wait_for_timeout(900)
@@ -1546,7 +1839,7 @@ def run_pwa_section(browser):
     dl.value.save_as(path)
     payload = json.load(open(path, encoding='utf-8'))
     check('평문 백업 data.decks', isinstance(payload.get('data', {}).get('decks'), list))
-    check('평문 백업 appVersion 2.2.2', payload.get('appVersion') == '2.2.2', payload.get('appVersion'))
+    check('평문 백업 appVersion 2.2.3', payload.get('appVersion') == '2.2.3', payload.get('appVersion'))
     check('PWA 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 

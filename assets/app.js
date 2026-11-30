@@ -1,6 +1,17 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v2.2.3 (Gemini 3.x thinking 끄기 · 최신 모델 우선순위)
+   - 성우 님 키의 실제 모델 목록(2026-11 기준 gemini-3.8-flash·gemini-3.1-flash-lite·gemini-flash-lite-latest 등 25개)에 맞춰 모델 순위를 고쳤습니다.
+     '사용 가능한 모델 불러오기'로 확인된 모델(dynamicModels)이 있으면 그 모델들을 목록 맨 앞에 두고,
+     그 안에서 flash-lite 최신 → flash 최신 순으로 세웁니다. 2.0-flash처럼 404가 나는 구형 모델은 정적 후보에서 뺐습니다.
+   - thinkingConfig.thinkingBudget = 0을 gemini-2.5·3.x flash/flash-lite 계열 전체로 넓혔습니다(pro·transcribe·customtools 제외).
+     연결 테스트의 가벼운 generateContent(probeGenerate)에도 같은 설정을 넣어, thinking이 maxOutputTokens 8개를 다 먹고 빈 응답이 되던 문제를 막습니다.
+     400으로 거절하는 모델이면 thinkingConfig를 빼고 즉시 재시도하는 안전장치는 그대로입니다.
+   - 기본 모델(gemini-2.5-flash-lite)이 이 키에 없거나 느리면(404·타임아웃) models.list를 한 번 받아
+     키에서 확인된 최신 flash-lite/flash로 바로 바꿔 저장합니다(초기 상태에서도 자동 전환).
+   - models.list 필터에서 transcribe·customtools 같은 특수 용도 모델을 빼 실수로 고르지 않게 했습니다.
+
    v2.2.1 (AI 타임아웃 자동 우회 · 속도 개선)
    - "AI 응답이 22초 안에 오지 않아 중단했어요"가 잦던 문제를 고쳤습니다. 기본 모델을 가장 가벼운 gemini-2.5-flash-lite로 바꾸고,
      모델 순위도 gemini-2.5-flash-lite → gemini-2.0-flash → gemini-2.5-flash → gemini-2.0-flash-lite 순으로 빠른 모델부터 세웁니다.
@@ -33,7 +44,7 @@
      카드·퀴즈는 만들지 않습니다. 확인 화면에서 고친 뒤 [지식 허브에 저장]을 누르면 추가 AI 호출 없이 즉시 저장됩니다.
      [AI 없이 그대로 저장]은 원문 메모만 골라 둔 카테고리에 바로 쌓습니다.
    - 속도: fetch에 AbortController 타임아웃(기본 22초)을 걸어 5분씩 멈추지 않게 하고,
-     gemini-2.5-flash 계열에는 thinkingConfig.thinkingBudget = 0을 보내 긴 thinking 지연을 없앱니다(400으로 거절되면 자동으로 빼고 재시도).
+     gemini-2.5-flash 계열에는 thinkingConfig.thinkingBudget = 0을 보내 긴 thinking 지연을 없앱니다(400으로 거절되면 자동으로 빼고 재시도). (v2.2.3에서 3.x 계열까지 확대)
      503·429는 같은 모델 1회 재시도 후 다음 모델로 빠르게 우회합니다(요청당 최대 3회).
    - 지식 탭 = 지식 허브: 카테고리별 지식 노트(요약·핵심 포인트·근거)를 검색·열람·수정·삭제·카테고리 이동.
    - 복습 = 저장된 지식 전체(또는 카테고리)에서 매번 새롭게 교차 출제: 홈 [전체 지식 복습 시작]이
@@ -90,7 +101,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '2.2.2';
+  var APP_VERSION = '2.2.3';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -221,10 +232,14 @@
   var DB_KEY = 'hms.db.v1';
   var SET_KEY = 'hms.settings.v1';
   var API_KEY = 'hms.gemini.key';
-  /* v2.2.1: gemini-2.5-flash가 혼잡·지연으로 타임아웃에 자주 걸려, 가볍고 빠른 flash-lite를 기본 모델로 씁니다. */
+  /* v2.2.1: gemini-2.5-flash가 혼잡·지연으로 타임아웃에 자주 걸려, 가볍고 빠른 flash-lite를 기본 모델로 씁니다.
+     v2.2.3: 이 키에 2.5-flash-lite가 없거나 느리면 models.list를 받아 확인된 최신 flash-lite/flash로 바로 옮깁니다(autoSwitchToConfirmed). */
   var DEFAULT_MODEL = 'gemini-2.5-flash-lite';
-  /* v2.2.1 빠른 모델 우선순위 — 앞에 있을수록 먼저 시도합니다(타임아웃 시 이 순서로 자동 우회). */
-  var FAST_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.0-flash-lite'];
+  /* v2.2.3 정적 후보 순위 — 앞에 있을수록 먼저 시도합니다(타임아웃 시 이 순서로 자동 우회).
+     2.0-flash·2.0-flash-lite는 이 키에서 404라 뺐고, 3.x flash-lite·flash와 latest 별칭을 뒤에 둡니다.
+     키에서 확인된 모델(dynamicModels)이 있으면 rankModels가 그 모델들을 이 목록보다 앞에 세웁니다. */
+  var FAST_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-flash-lite-latest',
+                     'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
   var OLD_DEFAULT_MODEL = 'gemini-2.5-flash';   // 예전 기본값 — 남아 있으면 한 번만 더 빠른 기본 모델로 옮깁니다.
   var MODEL_MOVED_KEY = 'hms.model.v221';
   /* Gemini API(v1beta) 기본 후보 모델명. 키마다 실제로 열려 있는 모델이 달라서 이 목록은 '기본 후보'이고,
@@ -272,7 +287,8 @@
     apiKey = localStorage.getItem(API_KEY) || '';
     pinRecord = readPinRecord();
     /* v2.2.1: 예전 기본 모델(gemini-2.5-flash)이 설정에 남아 있으면 더 빠른 기본 모델로 한 번만 옮깁니다.
-       설정 화면 목록에는 그대로 남아 있어 언제든 다시 고를 수 있습니다. */
+       설정 화면 목록에는 그대로 남아 있어 언제든 다시 고를 수 있습니다.
+       v2.2.3: 조건은 'gemini-2.5-flash 그대로'일 때만입니다. 성우 님이 고른 3.x 모델은 절대 건드리지 않습니다. */
     try {
       if (!localStorage.getItem(MODEL_MOVED_KEY)) {
         localStorage.setItem(MODEL_MOVED_KEY, '1');
@@ -1516,7 +1532,7 @@
       if (!lines.length) { toast('노트 내용을 한 줄 이상 입력해 주세요.', true); return; }
       item.title = v('edTitle').trim().slice(0, 60) || '노트';
       item.summary = v('edSummary').trim().slice(0, 300);
-      item.keyPoints = splitLines(v('edPoints')).slice(0, 8);
+      item.keyPoints = splitLines(v('edPoints')).slice(0, 24);   /* v2.2.3: 원문 디테일을 잘라 버리지 않도록 개수 상한을 넓힘 */
       item.lines = lines;
       item.sourceQuote = v('edQuote').trim().slice(0, 400);
       item.updatedAt = nowIso();
@@ -2272,33 +2288,76 @@
   var GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
 
   /* ---------- 모델 목록 · 자동 폴백 (v1.5.2) ---------- */
+  /* v2.2.3: transcribe·customtools처럼 글쓰기용이 아닌 특수 용도 모델은 목록에서 뺍니다(실수 선택 방지). */
   function isTextModel(name) {
     if (!name || name.indexOf('gemini') !== 0) return false;
-    return !/embedding|imagen|veo|tts|audio|live|image|video|computer-use|robotics|learnlm/.test(name);
+    return !/embedding|imagen|veo|tts|audio|live|image|video|computer-use|robotics|learnlm|transcribe|customtools/.test(name);
+  }
+
+  /* v2.2.3: thinkingConfig.thinkingBudget = 0을 붙일 모델인지 — gemini 2.5·3.x의 flash/flash-lite 계열.
+     pro·transcribe·customtools는 대상이 아닙니다. */
+  function stopsThinking(model) {
+    var m = String(model || '').replace(/^models\//, '');
+    if (m.indexOf('gemini') !== 0) return false;
+    if (/pro|transcribe|customtools/.test(m)) return false;
+    return /^gemini-(2\.5|3)(\.\d+)?-(flash|flash-lite)/.test(m) || /flash(-lite)?-latest$/.test(m);
+  }
+
+  /* v2.2.3 계열·버전 점수 — 세대(3.x > 2.5 > 2.0)가 먼저, 같은 세대에서는 flash-lite > flash > 그 외 > pro,
+     같은 계열이면 버전이 높은 것(3.8 > 3.7 > 3.5 > 3.1)이 먼저입니다. latest 별칭은 최신 세대로 봅니다.
+     세대 가중치(10000)가 계열(2000)+버전(최대 999)보다 커서 2.5-flash-lite가 3.x flash보다 앞서지 않고,
+     같은 3.x 안에서는 flash-lite가 flash보다 앞섭니다. */
+  function modelFamilyScore(m) {
+    var v = /^gemini-(\d+)(?:\.(\d+))?/.exec(m);
+    var gen = v ? Math.min(Number(v[1]), 9) : 3;   // 버전 없는 이름(flash-lite-latest 등)은 최신 세대로 봅니다
+    var s = gen * 10000;
+    if (/flash-lite/.test(m)) s += 2000;
+    else if (/flash/.test(m)) s += 1500;
+    else if (/pro/.test(m)) s += 0;
+    else s += 500;
+    if (v) s += Math.min(Number(v[1]), 9) * 100 + Math.min(Number(v[2] || 0), 99);
+    else s += 400;   // latest 별칭은 '그 계열의 최신'으로 보되, 계열 간격(400<500)을 넘지 않게 합니다
+    if (/preview|experimental|exp$/.test(m)) s -= 50;
+    return s;
   }
 
   /* v2.2.1: 빠른 모델(flash-lite → 2.0-flash → 2.5-flash → 2.0-flash-lite)을 앞세우고,
      목록에 없는 새 모델은 버전·flash 여부로 점수를 매길 뒤에 붙입니다. */
+  /* v2.2.3 모델 정렬 — ① 키에서 확인된 모델 먼저 ② 그 안에서 flash-lite 최신 → flash 최신
+     ③ 정적 후보(FAST_MODELS)는 정한 순서대로 ④ 나머지(pro 등)는 계열·버전 점수대로. */
   function rankModels(list) {
+    var confirmed = {};
+    dynamicModels.forEach(function (m) { confirmed[m] = true; });
     var seen = {};
     return (list || []).filter(function (m) {
       if (typeof m !== 'string' || !isTextModel(m) || seen[m]) return false;
       seen[m] = true;
       return true;
     }).map(function (m) {
-      var fast = FAST_MODELS.indexOf(m);
-      if (fast >= 0) return { m: m, s: 1000 - fast };
-      var s = 0;
-      if (/flash/.test(m)) s += 100;
-      if (/lite/.test(m)) s += 20;
-      if (/pro/.test(m)) s -= 40;
-      var v = /gemini-(\d+)\.(\d+)/.exec(m);
-      if (v) s += (Number(v[1]) * 10 + Number(v[2])) * 6;
-      if (/preview|exp|experimental/.test(m)) s -= 30;
-      return { m: m, s: s };
+      return { m: m, c: confirmed[m] ? 1 : 0, idx: FAST_MODELS.indexOf(m), f: modelFamilyScore(m) };
     }).sort(function (a, b) {
-      return b.s - a.s || (a.m.length - b.m.length) || (a.m < b.m ? -1 : 1);
+      var tie = (a.m.length - b.m.length) || (a.m < b.m ? -1 : 1);
+      if (a.c !== b.c) return b.c - a.c;
+      if (a.c) return (b.f - a.f) || tie;                              // 확인된 모델: 최신 계열 순
+      if ((a.idx >= 0) !== (b.idx >= 0)) return a.idx >= 0 ? -1 : 1;   // 정적 후보를 먼저
+      if (a.idx >= 0) return a.idx - b.idx;
+      return (b.f - a.f) || tie;
     }).map(function (x) { return x.m; });
+  }
+
+  /* v2.2.3 지금 환경에서 가장 권장하는 모델 — 키에서 확인된 모델이 있으면 그중 1순위, 없으면 정적 1순위. */
+  function recommendedModel() {
+    return rankModels(dynamicModels.length ? dynamicModels : BASE_MODELS)[0] || DEFAULT_MODEL;
+  }
+
+  /* v2.2.3 성우 님이 설정에서 직접 고른 모델인지 — 이런 모델은 자동 전환(autoSwitchToConfirmed)이 덮어쓰지 않습니다.
+     3.x flash 계열을 골랐으면 고른 것으로 보고, 그 밖에는 설정 화면에서 고를 때 남기는 표시(settings.modelPicked)로 판단합니다. */
+  function isUserPickedModel(m) {
+    var name = String(m || '').replace(/^models\//, '');
+    if (!name || name === DEFAULT_MODEL) return false;
+    if (settings.modelPicked === true) return true;
+    var v = /^gemini-(\d+)/.exec(name);
+    return !!(v && Number(v[1]) >= 3 && stopsThinking(name));
   }
 
   /* 기본 후보 + 키에서 확인된 모델 + 현재 선택 모델을 합쳐 정렬합니다. */
@@ -2312,10 +2371,11 @@
   function modelOptionsHtml() {
     var confirmed = {};
     dynamicModels.forEach(function (m) { confirmed[m] = true; });
+    var best = recommendedModel();
     return mergedModels().map(function (m) {
       var tags = [];
-      if (m === DEFAULT_MODEL) tags.push('권장 · 가장 빠름');
-      else if (FAST_MODELS.indexOf(m) >= 0) tags.push('빠른 응답');
+      if (m === best) tags.push('권장 · 가장 빠름');
+      else if (FAST_MODELS.indexOf(m) >= 0 || stopsThinking(m)) tags.push('빠른 응답');
       if (confirmed[m]) tags.push('키에서 확인됨');
       var tag = tags.length ? ' (' + tags.join(' · ') + ')' : '';
       return '<option value="' + esc(m) + '"' + (settings.model === m ? ' selected' : '') + '>' + esc(m) + tag + '</option>';
@@ -2324,7 +2384,7 @@
 
   function modelNoteHtml() {
     var msg = modelNotice || (dynamicModels.length
-      ? '이 키에서 확인된 모델 ' + dynamicModels.length + '개를 목록에 표시합니다. 응답이 늦으면 빠른 모델로 자동 우회합니다.'
+      ? '이 키에서 확인된 모델 ' + dynamicModels.length + '개를 목록에 표시합니다. 권장 모델은 <b>' + esc(recommendedModel()) + '</b>이고, 응답이 늦으면 빠른 모델로 자동 우회합니다.'
       : '기본 모델은 가장 빠른 <b>' + DEFAULT_MODEL + '</b>이고, 응답이 늦으면 빠른 모델로 자동 우회합니다. 키에 실제로 열려 있는 모델은 키마다 달라요. <b>사용 가능한 모델 불러오기</b>를 누르면 이 키에서 동작하는 모델만 목록에 담깁니다.');
     return '<p class="help">' + msg + '</p>';
   }
@@ -2389,6 +2449,22 @@
     if (changed && notify) toast('지원되는 모델(' + model + ')로 자동 연결했어요');
     refreshModelDom();
     return changed;
+  }
+
+  /* v2.2.3: 기본 모델이 이 키에 없거나 느릴 때(404·타임아웃) models.list로 확인한 최신 flash-lite/flash로 바꿔 저장합니다.
+     성우 님이 직접 고른 모델(3.x 등)은 절대 하위 모델로 덮어쓰지 않습니다. */
+  function autoSwitchToConfirmed(current) {
+    if (!dynamicModels.length) return false;
+    if (isUserPickedModel(current)) return false;
+    if (current !== DEFAULT_MODEL && dynamicModels.indexOf(current) >= 0) return false;
+    var best = recommendedModel();
+    if (!best || best === current || best === settings.model) return false;
+    if (modelFamilyScore(best) < modelFamilyScore(current)) return false;   // 느려진다는 이유로 성능을 낮추지 않습니다
+    settings.model = best;
+    persistSettings();
+    modelNotice = '이 키에서 확인된 가장 빠른 모델은 <b>' + esc(best) + '</b>입니다. 자동으로 연결해 두었어요.';
+    refreshModelDom();
+    return true;
   }
 
   /* 404·모델 없음 응답인지 판별합니다. */
@@ -2485,32 +2561,42 @@
   async function probeGenerate(model) {
     var out = { ok: false, seconds: 0 };
     var t0 = probeNow();
-    try {
-      out.res = await withAiTimeout(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
-        {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: '연결 확인입니다. 다른 말 없이 ok 라고만 답하세요.' }] }],
-            generationConfig: { temperature: 0, maxOutputTokens: 8 }
-          })
-        }, PROBE_TIMEOUT_MS);
-    } catch (e) {
-      out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
-      if (e && e.hmsTimeout) { out.timeout = true; return out; }
-      out.network = true;
-      out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
-      return out;
+    var noThinking = false;
+    var res = null;
+    var txt = '';
+    function probeBody() {
+      var gen = { temperature: 0, maxOutputTokens: 8 };
+      /* v2.2.3: 연결 테스트도 2.5·3.x flash면 thinking을 끕니다. 켜 둔 채면 thinking이 8토큰을 다 써 응답이 비어 나옵니다. */
+      if (!noThinking && stopsThinking(model)) gen.thinkingConfig = { thinkingBudget: 0 };
+      return {
+        contents: [{ role: 'user', parts: [{ text: '연결 확인입니다. 다른 말 없이 ok 라고만 답하세요.' }] }],
+        generationConfig: gen
+      };
     }
-    out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
-    if (!out.res.ok) {
-      var txt = ''; try { txt = await out.res.text(); } catch (e) {}
-      out.status = out.res.status;
-      out.modelMissing = modelMissingError(out.res.status, txt);
-      out.error = new Error(apiError(out.res.status, txt));
+    while (true) {
+      try {
+        res = await withAiTimeout(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
+          { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(probeBody()) },
+          PROBE_TIMEOUT_MS);
+      } catch (e) {
+        out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
+        if (e && e.hmsTimeout) { out.timeout = true; return out; }
+        out.network = true;
+        out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
+        return out;
+      }
+      out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
+      if (res.ok) break;
+      txt = ''; try { txt = await res.text(); } catch (e) {}
+      /* thinkingConfig를 모르는 모델이면 빼고 같은 모델로 한 번 더 */
+      if (res.status === 400 && !noThinking && /thinking/i.test(txt)) { noThinking = true; continue; }
+      out.status = res.status;
+      out.modelMissing = modelMissingError(res.status, txt);
+      out.error = new Error(apiError(res.status, txt));
       return out;
     }
     var data = {};
-    try { data = await out.res.json(); } catch (e) {}
+    try { data = await res.json(); } catch (e) {}
     var cand = (data.candidates || [])[0] || {};
     var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
     if (!text) { out.error = new Error('생성 응답이 비어 있어요.'); return out; }
@@ -2551,6 +2637,28 @@
     '4. sourceQuote에는 원문에서 글자 그대로 복사한 문장만 넣고, 해설(explanation)도 원문 근거로 1~2문장만 쓰세요.'
   ].join('\n');
 
+  /* v2.2.3: 요약이 원문 디테일을 버리고 뻔한 문장으로 줄어들지 않도록, 모든 정리 프롬프트가 함께 쓰는 지침.
+     keyPoints를 개수로 자르지 않고 '[항목명] 내용' 형식으로 원문 사실·수치·인명·일정을 빠짐없이 담게 합니다. */
+  var DETAIL_RULES = [
+    '[누락 금지 — 원문 디테일 살리기]',
+    '1. 원문에 적힌 사실·수치·기준·조건·예외·사례·인명·기관·일정·장소·연락처를 요약하며 빠뜨리지 말고, 뻔한 요약으로 끝내지 말고 누락 없이 담으세요.',
+    '2. 뻔한 일반론·추상적 표현으로 줄여 쓰지 말고, 원문의 구체 정보를 그대로 남깁니다(문장을 골라 옮기지 말고 모든 항목을 담으세요).',
+    '3. 각 핵심 포인트는 "[항목명] 내용" 형식으로 씁니다. 예: "[위치] 경기도 시흥(신천역 6번출구)", "[인력] 원장 3인(이창희·박민정·주우찬), 직원 10명 → 19명", "[진료시간] 평일 09:00~18:30", "[일정] 12월 5일 오전 10시", "[수치] 삭감률 2.1%(목표 1.5%)".',
+    '4. 항목 개수를 줄이지 마세요. 원문이 길면 포인트가 많이 나와도 되고(보통 5~15개), 필요하면 여러 노트로 나누어 담되 정보를 버리지 마세요.'
+  ].join('\n');
+
+  /* v2.2.3: 성우 님 회사 표준 프레임워크 HM5M(병원경영표준 5모델) — 정리·분류·태그의 관점으로만 참고합니다.
+     원문에 없는 사실을 더하지 않는 GROUNDING_RULES는 그대로입니다. */
+  var HM5M_RULES = [
+    '[참고 기준 — HM5M(병원경영표준 5모델): 분류·구조화 관점으로만]',
+    '- Vision: 비전수립·경영구조·조직문화·수익분석 (KPI: 매출·지출·수익)',
+    '- Marketing: 온·오프라인 마케팅 전략 수립과 실행 (KPI: ROAS)',
+    '- CRM: 예약·상담·재내원·소개 (KPI: 전환율 — 예약률·내원율·상담성공률)',
+    '- HR: 업무매뉴얼(직무기술서)·채용·교육·보상 (KPI: 생산성 — 시간당·직원당)',
+    '- CS: 직원 친절도·고객만족도 관리·CS교육·직원 코칭 (KPI: NPS)',
+    '- 이 틀은 원문 내용을 고르고 묶는 기준으로만 쓰세요. 틀에 맞추려고 원문에 없는 수치·기준·사례를 만들어 넣지 마세요.'
+  ].join('\n');
+
   /* v2.0.0 지식 추가 — AI 호출 1번으로 카테고리 배정 + 요약 + 지식 노트만 받습니다(카드·퀴즈 없음).
      v2.2.2: responseSchema 대신 아래 JSON 형식을 프롬프트로 지시합니다(응답 2~5초 목표). */
   function buildStudyPrompt(memo, title) {
@@ -2560,9 +2668,15 @@
       '',
       GROUNDING_RULES,
       '',
+      DETAIL_RULES,
+      '',
+      HM5M_RULES,
+      '',
       '[카테고리]',
       '- [기존 카테고리] 중 맞는 곳이 있으면 categoryMode="existing"과 그 id(categoryId)를 쓰세요. 일부만 맞으면 가장 많이 맞는 하나만.',
       '- 주제가 실질적으로 다르면 categoryMode="new"로 하고 title에 새 카테고리 이름(20자 이내)을 넣으세요.',
+      '- 새 카테고리 이름은 HM5M 모듈(Vision·Marketing·CRM·HR·CS) 중 중심이 되는 하나를 앞세우면 찾기 쉽습니다(예: "CRM · 예약·재내원", "HR · 채용·교육"). 여러 모듈에 걸치면 가장 중심인 것 하나만 고르세요.',
+      '- keyPoints 항목이 어느 모듈에 속하는지 분명하면 "[CRM] 상담 전환율 31%", "[Vision·수익] 월 매출 1.8억 원"처럼 모듈 태그를 붙여도 됩니다(원문에 없는 내용은 붙이지 마세요).',
       '',
       '[기존 카테고리]',
       categoryBrief(),
@@ -2580,9 +2694,10 @@
       '  "summary": "자료 핵심 1~2문장",',
       '  "understoodSummary": "해석 2~3문장",',
       '  "clarificationQuestion": "질문 또는 \"\"",',
-      '  "notes": [{"title": "노트 제목(20자 이내)", "summary": "노트 핵심 1~2문장", "keyPoints": ["원문 사실·수치 3~6개"], "sourceQuote": "그대로 복사한 원문 문장"}]',
+      '  "notes": [{"title": "노트 제목(20자 이내)", "summary": "노트 핵심 1~2문장", "keyPoints": ["[항목명] 원문 사실·수치를 빠짐없이"], "sourceQuote": "그대로 복사한 원문 문장"}]',
       '}',
-      '- 모든 값은 문자열, keyPoints는 문자열 배열. notes는 1~3개.',
+      '- 모든 값은 문자열, keyPoints는 문자열 배열(개수 제한 없음 — 원문에 있는 만큼 전부). notes는 1~3개.',
+      '- summary·understoodSummary도 원문의 구체 수치·인명·일정을 살려 쓰세요(뻔한 요약 금지).',
       '',
       '[주제명(사용자 지정)] ' + (title || '(없음 — 메모에서 정할 것)'),
       '',
@@ -2660,8 +2775,8 @@
       if (!n) return;
       /* v2.2.2: 스키마 없이 받은 응답이 배열 대신 문자열(줄바꿈·불릿)이어도 받아 줍니다. */
       var kpSrc = Array.isArray(n.keyPoints) ? n.keyPoints : splitLines(String(n.keyPoints || ''));
-      var keyPoints = kpSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim(); }).filter(Boolean).slice(0, 6);
-      var lines = (Array.isArray(n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean).slice(0, 8);
+      var keyPoints = kpSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim(); }).filter(Boolean).slice(0, 24);
+      var lines = (Array.isArray(n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean).slice(0, 24);
       var title = String(n.title || '').trim().slice(0, 60);
       if (!title || (!keyPoints.length && !lines.length)) return;
       if (!lines.length) lines = keyPoints.map(autoBlankLine);
@@ -2732,7 +2847,6 @@
     return out;
   }
 
-
   function apiError(status, body) {
     var msg = '';
     try { msg = (JSON.parse(body).error || {}).message || ''; } catch (e) {}
@@ -2751,14 +2865,14 @@
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
     var aiMs = Number(timeoutMs) || AI_TIMEOUT_MS;   // v2.1.0: 문항이 많은 출제는 더 길게 기다립니다.
 
-    /* 모델마다 본문을 새로 만듭니다 — 2.5 Flash 계열에만 thinkingBudget 0을 넣고, 거절되면 빼고 다시 보냅니다. */
+    /* 모델마다 본문을 새로 만듭니다 — 2.5·3.x Flash 계열에만 thinkingBudget 0을 넣고, 거절되면 빼고 다시 보냅니다. */
     var noThinking = false;
     function buildBody(model) {
       var gc = {
         temperature: temperature == null ? 0.4 : temperature,
         responseMimeType: 'application/json'
       };
-      if (!noThinking && /^gemini-2\.5-flash/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };
+      if (!noThinking && stopsThinking(model)) gc.thinkingConfig = { thinkingBudget: 0 };
       return { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: gc };
     }
 
@@ -2822,6 +2936,15 @@
       /* v2.2.1 타임아웃(AbortError)도 일시 지연으로 보고, 같은 모델을 다시 기다리지 않고 곧바로 다음 빠른 모델로 우회합니다. */
       if (r.timeout) {
         slow = true;
+        /* v2.2.3: 첫 타임아웃이면 이 키의 모델 목록을 한 번 해 확인해, 확인된 최신 flash-lite/flash로 옮겨 저장합니다. */
+        if (!listFetched) {
+          listFetched = true;
+          try {
+            var slowFound = await refreshModelList(apiKey);
+            if (slowFound && slowFound.length) extra = slowFound.slice(0, 40);
+          } catch (e) { /* 목록을 못 받아도 다음 후보로 계속 */ }
+          autoSwitchToConfirmed(original);
+        }
         model = nextCandidate();
         continue;
       }
@@ -3133,8 +3256,8 @@
     (a.noteDraft || []).forEach(function (n) {
       var title = String((n && n.title) || '').trim();
       if (!title) return;
-      var keyPoints = splitLines(Array.isArray((n && n.keyPoints)) ? n.keyPoints.join('\n') : String((n && n.keyPoints) || '')).slice(0, 8);
-      var lines = keyPoints.length ? keyPoints.map(autoBlankLine) : ((n.lines || []).slice(0, 8));
+      var keyPoints = splitLines(Array.isArray((n && n.keyPoints)) ? n.keyPoints.join('\n') : String((n && n.keyPoints) || '')).slice(0, 24);
+      var lines = keyPoints.length ? keyPoints.map(autoBlankLine) : ((n.lines || []).slice(0, 24));
       if (!lines.length) return;
       var note = {
         id: uid('n'), title: title.slice(0, 60),
@@ -3922,7 +4045,7 @@
     }
     if (bind) {
       if (bind === 'apiKey') return;        // 저장 버튼으로만 반영
-      if (bind === 'model') { settings.model = el.value; persistSettings(); return; }
+      if (bind === 'model') { settings.model = el.value; settings.modelPicked = true; persistSettings(); return; }
       ui.add[bind] = el.value;
       if (bind === 'text') {
         var cc = document.getElementById('charCount');
@@ -4457,7 +4580,7 @@
       title: String(data.title || '').trim().slice(0, 80),
       summary: String(data.summary || '').trim().slice(0, 2000),
       keyPoints: Array.isArray(data.keyPoints)
-        ? data.keyPoints.map(function (p) { return String(p || '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8)
+        ? data.keyPoints.map(function (p) { return String(p || '').trim().slice(0, 300); }).filter(Boolean).slice(0, 24)
         : [],
       raw: String(data.raw || '').trim().slice(0, 4000),
       body: String(data.body || data.summary || '').trim().slice(0, 4000),
@@ -4585,10 +4708,16 @@
       '1. 메모에 적힌 내용만 쓰세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
       '2. date: 메모에 날짜가 분명히 있으면 YYYY-MM-DD, 없으면 오늘 날짜(' + today() + ') 그대로.',
       '3. tag: ' + HOSP_TAG_KEYS.join(' / ') + ' 중 하나만. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 할 일·요청 과제는 "과제", 나머지는 "기타".',
-      '4. summary: 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현과 수치를 그대로 살려 쓰세요.',
+      '4. summary: 핵심을 한국어 2~6문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현·수치·인명·일정을 그대로 살려 쓰세요.',
+      '5. 원문에 적힌 구체 정보(위치·개원·인원·진료시간·동행자·매출 등)는 summary 안에 빠짐없이 담으세요. 항목으로 나누기 좋은 내용은 "[항목명] 내용" 형태로 문장 안에 넣어도 됩니다.',
+      '6. 뻔한 표현으로 축약해 정보가 줄어든 요약을 만들지 마세요.',
+
+      '[참고 기준 — HM5M(병원경영표준 5모델): 정리 관점으로만]',
+      '- 매출·지출·수익(Vision), 마케팅·광고·ROAS(Marketing), 예약·상담·재내원·소개·전환율(CRM), 직원·채용·교육·보상·생산성(HR), 친절도·만족도·CS교육·코칭·NPS(CS) 내용이 메모에 있으면 해당 모듈을 떠올려 빠뜨리지 않고 담으세요.',
+      '- summary 안에서 그 내용을 짧게 표시할 때만 "[Vision]", "[Marketing]", "[CRM]", "[HR]", "[CS]" 태그를 붙이세요(예: "[CRM] 상담 전환율 31%"). 태그를 위해 원문에 없는 내용을 만들지 마세요.',
       '',
       '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
-      '{"date": "YYYY-MM-DD", "tag": "' + HOSP_TAG_KEYS.join('|') + '", "summary": "2~4문장"}',
+      '{"date": "YYYY-MM-DD", "tag": "' + HOSP_TAG_KEYS.join('|') + '", "summary": "2~6문장, 원문 디테일 유지"}',
       '',
       '[병원]',
       '이름: ' + hp.name + (hp.dept ? ' / ' + hp.dept : '') + (hp.contact ? ' / 담당 ' + hp.contact : ''),
@@ -4610,8 +4739,8 @@
     if (d.getFullYear() !== p[0] || d.getMonth() !== p[1] - 1 || d.getDate() !== p[2]) date = today();
     var tag = String(raw.tag || '').trim();
     if (HOSP_TAG_KEYS.indexOf(tag) < 0) tag = '기타';
-    var summary = String(raw.summary || '').trim().slice(0, 1200);
-    if (!summary) summary = String(note || '').trim().slice(0, 1200);
+    var summary = String(raw.summary || '').trim().slice(0, 2000);   /* v2.2.3: 디테일이 긴 요약도 잘리지 않게 */
+    if (!summary) summary = String(note || '').trim().slice(0, 2000);
     return { date: date, tag: tag, summary: summary };
   }
 
@@ -4709,7 +4838,7 @@
     var hint = '';
     if (a.mode === 'existing') {
       var pre = hospitalById(a.hospId);
-      if (pre) hint = '\n[이미 고른 병원] ' + pre.id + ' | ' + pre.name + ' — 이 병원 기록으로 정리하고 matchedHospitalId에 이 id를 그대로 쓰새요.';
+      if (pre) hint = '\n[이미 고른 병원] ' + pre.id + ' | ' + pre.name + ' — 이 병원 기록으로 정리하고 matchedHospitalId에 이 id를 그대로 쓰세요.';
     } else if (a.mode === 'new' && String(a.newName || '').trim()) {
       hint = '\n[이미 정한 새 병원] ' + String(a.newName).trim() + ' — 목록에 없으니 isNewHospital은 true, suggestedHospitalName은 이 이름으로 쓰새요.';
     }
@@ -4723,16 +4852,22 @@
       '3. isNewHospital: 목록에 맞는 병원이 없을 때만 true.',
       '4. suggestedHospitalName: 신규일 때만 메모에 적힌 병원명 그대로. 병원명이 없으면 ""(추측해서 만들지 말 것). 기존 병원이면 "".',
       '5. suggestedHospitalRegion: 메모에 지역이 있으면 그대로, 없으면 "". 기존 병원이면 "".',
-      '6. suggestedHospitalNote: 그 병원에 계속 기억할 한 줄(진료과·규모·담당자)이 메모에 있을 때만, 없으면 "".',
+      '6. suggestedHospitalNote: 신규 병원이면 병원의 핵심 기본정보(위치·개원 시기·진료과·규모·원장·진료시간 등 메모에 있는 것)를 한 줄로 정리해 넣으세요. 기존 병원이면 새로 알게 된 기본정보가 있을 때만, 없으면 "". 메모에 없는 값은 만들지 마세요.',
       '7. date: 메모에 날짜가 분명히 있으면 YYYY-MM-DD, 없으면 오늘 날짜(' + today() + ').',
       '8. kind: ' + HOSP_TAG_KEYS.join(' / ') + ' 중 하나만. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 할 일·요청 과제는 "과제", 나머지는 "기타".',
       '9. title: 한 눈에 알아볼 한국어 제목 20자 이내(병원명은 반복하지 않기).',
-      '10. summary: 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현과 수치를 그대로 살려 쓰세요.',
-      '11. keyPoints: 메모에서 바로 쓸 수 있는 서로 다른 사실 2~5개, 각 60자 이내.',
+      '10. summary: 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현과 수치·인명·일정을 그대로 살려 쓰세요(뻔한 요약으로 축약해 정보를 줄이지 말 것).',
+      '11. keyPoints: 메모에 나온 사실·수치·인명·일정·기본정보(위치·개원·진료과·원장·직원·진료시간·동행자 등)·현황·이슈·과제를 누락 없이 전부 담으세요. 개수 제한은 없고, 원문에 있는 만큼 모두 적습니다.',
+      '12. 각 keyPoints 항목은 "[항목명] 내용" 형식으로 씁니다. 항목명은 위치·개원·인력·진료시간 같은 기본정보 이름이나, 아래 HM5M 모듈(Vision·Marketing·CRM·HR·CS) 중 알맞은 것을 쓰세요. 예: "[위치] 경기도 시흥(신천역 6번출구)", "[개원] 2025년 12월", "[인력] 원장 3인(이창희·박민정·주우찬), 직원 10명 → 19명", "[Vision·수익] 월 매출 1.8억 원", "[CRM] 상담 전환율 31%", "[HR] 인력 채용 3명 진행 중", "[CS] 친절도 교육 예정".',
+      '13. 항목마다 따로 적어 원문 문장을 통째로 옮겨도 좋습니다. 빠뜨리는 것보다 나누어 적는 편이 낫습니다.',
+
+      '[참고 기준 — HM5M(병원경영표준 5모델): 항목 태그로만]',
+      '- Vision: 비전수립·경영구조·조직문화·수익분석(매출·지출·수익) / Marketing: 온·오프라인 마케팅(ROAS) / CRM: 예약·상담·재내원·소개(전환율) / HR: 업무매뉴얼·채용·교육·보상(생산성) / CS: 친절도·고객만족·CS교육·코칭(NPS)',
+      '- 메모에 해당 내용이 있을 때만 그 모듈 태그를 붙이세요. 태그에 맞추려고 원문에 없는 내용을 만들지 마세요.',
       '',
       '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
-      '{"matchedHospitalId": "", "isNewHospital": false, "suggestedHospitalName": "", "suggestedHospitalRegion": "", "suggestedHospitalNote": "", "date": "YYYY-MM-DD", "kind": "' + HOSP_TAG_KEYS.join('|') + '", "title": "", "summary": "", "keyPoints": [""]}',
-      '- keyPoints는 문자열 배열, isNewHospital는 true/false. 모든 필드를 빠짐없이 넣으세요.',
+      '{"matchedHospitalId": "", "isNewHospital": false, "suggestedHospitalName": "", "suggestedHospitalRegion": "", "suggestedHospitalNote": "", "date": "YYYY-MM-DD", "kind": "' + HOSP_TAG_KEYS.join('|') + '", "title": "", "summary": "", "keyPoints": ["[항목명] 내용"]}',
+      '- keyPoints는 문자열 배열(개수 제한 없음, 원문 디테일 누락 없이), isNewHospital는 true/false. 모든 필드를 빠짐없이 넣으세요.',
       '',
       '[등록된 병원 목록 — id | 이름 | 진료과 | 지역]',
       hospMatchList(),
@@ -4767,7 +4902,7 @@
     var title = String(raw.title || '').trim().slice(0, 80);
     if (!title) title = summary.split(/[.\n]/)[0].trim().slice(0, 40);
     var pointSrc = Array.isArray(raw.keyPoints) ? raw.keyPoints : splitLines(String(raw.keyPoints || ''));
-    var points = pointSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8);
+    var points = pointSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim().slice(0, 300); }).filter(Boolean).slice(0, 24);
     return {
       hospId: hp ? hp.id : '',
       name: hp ? hp.name : name,
@@ -5184,6 +5319,11 @@
         todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model,
         models: dynamicModels.slice(0, 80), modelNotice: modelNotice, lastToast: lastToast,
         modelOptions: mergedModels(),
+        recommendedModel: recommendedModel(),
+        /* v2.2.3: thinkingBudget 0을 붙이는 모델 판별을 화면에서도 확인할 수 있게 샘플을 노출합니다. */
+        noThinkingModels: ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest', 'gemini-flash-latest',
+                           'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-transcribe',
+                           'gemini-3.1-flash-customtools'].filter(stopsThinking),
         memos: memos, quizzes: quizzes, variants: variants,
         notes: noteTotal, reviewQuizzes: reviewQuizzes,
         knowledgeFilter: ui.knowledgeSearch || '',
