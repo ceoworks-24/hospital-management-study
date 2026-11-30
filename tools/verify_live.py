@@ -5,7 +5,10 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v2.0.0 — 나만의 지식 허브 + 전체 지식 교차 복습)
+검증 범위 (v2.1.0 — 복습 문제 수 선택 + v2.0.0 지식 허브)
+- 복습 문제 수 5·10·15·20 칩: 홈 히어로·카테고리 상세에 같은 칩, 기본 10, 선택값 localStorage 기억,
+  선택 수가 AI 출제 프롬프트([분량] 정확히 N문항)·세션 문항 수·저장된 문제 복습·로컬 출제에 반영
+- 15·20문항은 AI 타임아웃을 40초로 늘려 짧은 타임아웃에서도 완주
 - 지식 추가: AI 호출 1번(카테고리 배정 + 요약 + 지식 노트만) · 카드·퀴즈 미생성 · thinkingConfig.thinkingBudget=0 전송
 - 확인 화면 수정 → [지식 허브에 저장]이 추가 AI 호출 없이 즉시 저장 · [AI 없이 그대로 저장]도 즉시
 - 지식 탭 = 지식 허브: 노트 검색·열람·수정·카테고리 이동
@@ -246,17 +249,20 @@ def study_response(prompt):
 
 
 def review_response(prompt):
-    """프롬프트에 적힌 noteId/categoryId를 그대로 근거로 삼아 7문항을 만듭니다."""
+    """프롬프트에 적힌 noteId/categoryId를 그대로 근거로 삼고, [분량]에 적힌 수만큼 문항을 만듭니다."""
     pairs = re.findall(r'noteId: (\S+) \| categoryId: (\S+)', prompt)
     if not pairs:
         pairs = [(n, category_id['value']) for n in review_note_ids['value']] or [('n-unknown', 'deck-unknown')]
+    m = re.search(r'\[분량\] 정확히 (\d+)문항', prompt)
+    want = int(m.group(1)) if m else 7
     review_seq['n'] += 1
     seq = review_seq['n']
     items = []
-    for i, tpl in enumerate(REVIEW_TEMPLATES):
+    for i in range(want):
+        tpl = REVIEW_TEMPLATES[i % len(REVIEW_TEMPLATES)]
         nid, cid = pairs[i % len(pairs)]
         item = dict(tpl)
-        item['question'] = tpl['question'] + ' (세트 %d)' % seq
+        item['question'] = tpl['question'] + ' (세트 %d·%d)' % (seq, i)
         item['noteId'] = nid
         item['categoryId'] = cid
         item['sourceQuote'] = '원문 근거 문장 ' + str(i + 1)
@@ -371,11 +377,23 @@ def main():
         overflow = pg.evaluate('document.documentElement.scrollWidth - window.innerWidth')
         check('가로 오버플로 없음', overflow <= 1, overflow)
 
+        # ---------- 1b. 빈 지식: 전체 지식 다운로드 안내 ----------
+        pg.click('.tab[data-view="library"]')
+        pg.wait_for_timeout(300)
+        check('빈 지식: 다운로드 버튼', pg.locator('[data-act="export-knowledge"]:visible').count() == 1)
+        pg.click('[data-act="export-knowledge"]')
+        pg.wait_for_timeout(300)
+        check('빈 지식: 다운로드 대신 안내 토스트', '아직 저장된 지식이 없어요' in pg.evaluate('window.HMS.getState().lastToast'),
+              pg.evaluate('window.HMS.getState().lastToast'))
+        check('빈 지식: 모달 열리지 않음', pg.locator('.dialog').count() == 0)
+        pg.click('.tab[data-view="home"]')
+        pg.wait_for_timeout(250)
+
         # ---------- 2. 설정 · 키 · 버전 ----------
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 2.0.0', '2.0.0' in pg.inner_text('.screen'))
+        check('버전 표시 2.1.0', '2.1.0' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(300)
@@ -543,6 +561,52 @@ def main():
         # 이동한 노트를 원래 카테고리로 되돌리지 않고, 이후 복습은 전체 지식에서 확인합니다.
         go_home(pg)
 
+        # ---------- 4b. 전체 지식 다운로드 (.doc / .md) ----------
+        pg.click('.tab[data-view="library"]')
+        pg.wait_for_timeout(300)
+        check('지식 탭: 전체 지식 다운로드 버튼', pg.locator('[data-act="export-knowledge"]:visible').count() == 1)
+        pg.click('[data-act="export-knowledge"]')
+        pg.wait_for_timeout(350)
+        check('다운로드 모달 열림', pg.locator('.dialog h3', has_text='전체 지식 다운로드').count() == 1)
+        check('다운로드 모달: 형식 2가지', pg.locator('.dialog [data-act="export-doc"]').count() == 1 and
+              pg.locator('.dialog [data-act="export-md"]').count() == 1)
+        check('다운로드 모달: 카테고리·노트 수 안내', '카테고리 2개' in pg.inner_text('.dialog') and '지식 노트 3개' in pg.inner_text('.dialog'),
+              pg.inner_text('.dialog')[:100])
+
+        with pg.expect_download(timeout=20000) as doc_info:
+            pg.click('.dialog [data-act="export-doc"]')
+        doc_dl = doc_info.value
+        check('.doc 파일명 날짜 포함', re.match(r'^병원경영스터디_전체지식_\d{4}-\d{2}-\d{2}\.doc$', doc_dl.suggested_filename) is not None,
+              doc_dl.suggested_filename)
+        doc_text = open(doc_dl.path(), encoding='utf-8').read()
+        check('.doc: Word HTML 형식', '<html' in doc_text and 'urn:schemas-microsoft-com:office:word' in doc_text)
+        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.1.0' in doc_text and '카테고리 2개' in doc_text)
+        deck_titles = [d['title'] for d in db_of(pg)['decks']]
+        check('.doc: 카테고리 제목(h2)', len(deck_titles) == 2 and all(('<h2>' + t + '</h2>') in doc_text for t in deck_titles), deck_titles)
+        check('.doc: 노트 제목(h3)', '수정된 지식 노트' in doc_text)
+        check('.doc: 요약 인용 박스', '<blockquote class="sum">' in doc_text and '수정된 요약입니다.' in doc_text)
+        check('.doc: 핵심 포인트 불릿', '<ul>' in doc_text and '<li>' in doc_text and '수정된 핵심 포인트 1' in doc_text)
+        check('.doc: 원문 메모 회색 박스', 'class="memo"' in doc_text and '11월 4주 주간 운영회의 메모' in doc_text)
+        check('.doc: 다운로드 후 모달 닫힘', pg.locator('.dialog').count() == 0)
+
+        pg.click('[data-act="export-knowledge"]')
+        pg.wait_for_timeout(300)
+        with pg.expect_download(timeout=20000) as md_info:
+            pg.click('.dialog [data-act="export-md"]')
+        md_dl = md_info.value
+        check('.md 파일명 날짜 포함', re.match(r'^병원경영스터디_전체지식_\d{4}-\d{2}-\d{2}\.md$', md_dl.suggested_filename) is not None,
+              md_dl.suggested_filename)
+        md_raw = open(md_dl.path(), 'rb').read()
+        check('.md: UTF-8 BOM', md_raw.startswith(b'\xef\xbb\xbf'))
+        md_text = md_raw.decode('utf-8-sig')
+        check('.md: 제목·카테고리·노트 구조', md_text.startswith('# 병원경영스터디 전체 지식') and
+              all(('## ' + t) in md_text for t in deck_titles) and '### 수정된 지식 노트' in md_text, deck_titles)
+        check('.md: 인용·불릿 문법', '> 수정된 요약입니다.' in md_text and '- 수정된 핵심 포인트 1' in md_text)
+        check('.md: 원문 메모 담김', '11월 4주 주간 운영회의 메모' in md_text and '> 두 번째 메모' in md_text)
+        check('.md: 다운로드 후 모달 닫힘', pg.locator('.dialog').count() == 0)
+        pg.click('.tab[data-view="home"]')
+        pg.wait_for_timeout(250)
+
         # ---------- 5. 전체 지식 복습 ----------
         st = state(pg)
         check('홈: 지식 노트 수 표시', '3개 지식 노트' in pg.inner_text('.hero .big'), pg.inner_text('.hero .big'))
@@ -553,14 +617,14 @@ def main():
         pg.wait_for_timeout(300)
         st = state(pg)
         check('복습 세션 시작', st and st['session'] and st['session']['mode'] == 'review', st and st['session'])
-        check('복습 문제 6~8개', st and 6 <= st['session']['total'] <= 8, st and st['session']['total'])
+        check('복습 문제 10개(기본값)', st and st['session']['total'] == 10, st and st['session']['total'])
         check('복습 AI 호출 1회', len(captured) - before_review == 1, len(captured) - before_review)
         rprompt = captured[-1]['prompt']
         rschema = captured[-1]['schema'] or {}
         rprops = rschema.get('properties', {}).get('items', {}).get('items', {}).get('properties', {})
         check('복습 프롬프트: 내 지식 노트', '[내 지식 노트]' in rprompt)
         check('복습 프롬프트: 노트 id 연결 지시', 'noteId' in rprompt and 'categoryId' in rprompt)
-        check('복습 프롬프트: 6~8문항 지시', '6~8문항' in rprompt)
+        check('복습 프롬프트: 10문항 지시', '정확히 10문항' in rprompt, rprompt[rprompt.find('[분량]'):rprompt.find('[분량]') + 60])
         check('복습 프롬프트: 기존 노트 내용 포함', '손익·청구 점검' in rprompt or '12월 첫 주 점검' in rprompt, rprompt[:120])
         check('복습 스키마: noteId 필수', 'noteId' in (rschema.get('properties', {}).get('items', {}).get('items', {}).get('required') or []))
         check('복습 스키마: 네 유형', set(rprops.get('type', {}).get('enum', [])) == {'ox', 'mc', 'blank', 'scenario'}, rprops.get('type'))
@@ -574,7 +638,7 @@ def main():
 
         # 문항 풀기 (최대 8개)
         answered = 0
-        for _ in range(8):
+        for _ in range(12):
             if pg.locator('.appbar [data-act="exit-session"]').count() == 0:
                 break
             if pg.locator('[data-act="answer"]').count():
@@ -596,12 +660,92 @@ def main():
         go_home(pg)
         pg.screenshot(path=os.path.join(OUT_DIR, 'live_home.png'))
 
+        # ---------- 5b. 복습 문제 수 선택 (v2.1.0) ----------
+        chip_labels = pg.locator('.hero .count-chip').all_inner_texts()
+        check('홈: 문제 수 칩 4개', pg.locator('.hero .count-chip').count() == 4, pg.locator('.hero .count-chip').count())
+        check('홈: 5·10·15·20문제 칩', [t.replace('\n', '') for t in chip_labels] == ['5문제', '10문제', '15문제', '20문제'], chip_labels)
+        check('홈: 기본 10문제 선택', pg.eval_on_selector_all('.hero .count-chip.on', 'els => els.map(e => e.textContent)') == ['10문제'])
+        check('홈: 문제 수 칩 넘침 없음', pg.evaluate("document.querySelector('.hero .count-row').scrollWidth <= document.querySelector('.hero .count-row').clientWidth + 1"))
+
+        pg.click('.hero .count-chip[data-n="5"]')
+        pg.wait_for_timeout(300)
+        st = state(pg)
+        check('5문제 선택: 상태 반영', st and st['reviewCount'] == 5, st and st['reviewCount'])
+        check('5문제 선택: 칩 표시', pg.eval_on_selector_all('.hero .count-chip.on', 'els => els.map(e => e.textContent)') == ['5문제'])
+        check('5문제 선택: localStorage 기억', (json.loads(pg.evaluate("localStorage.getItem('hms.settings.v1') || '{}'")).get('reviewCount')) == 5)
+        before = len(captured)
+        pg.click('[data-act="start-review-all"]')
+        pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=15000)
+        pg.wait_for_timeout(200)
+        st = state(pg)
+        check('5문제: 세션 문항 5개', st and st['session'] and st['session']['total'] == 5, st and st['session'])
+        check('5문제: 프롬프트 5문항 지시', len(captured) - before == 1 and '정확히 5문항' in captured[-1]['prompt'], captured[-1]['prompt'][captured[-1]['prompt'].find('[분량]'):][:40] if captured else '')
+        check('5문제: 세션 제목 복습', st and st['session']['title'].endswith('복습'))
+        pg.click('.appbar [data-act="exit-session"]')
+        pg.wait_for_timeout(400)
+        go_home(pg)
+
+        pg.click('.hero .count-chip[data-n="20"]')
+        pg.wait_for_timeout(250)
+        before = len(captured)
+        pg.click('[data-act="start-review-all"]')
+        pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=15000)
+        pg.click('.appbar [data-act="exit-session"]')
+        pg.wait_for_timeout(400)
+        check('20문제: 프롬프트 20문항 지시', len(captured) - before == 1 and '정확히 20문항' in captured[-1]['prompt'])
+        all_quiz = sum(len(d['quizzes']) for d in db_of(pg)['decks'])
+        check('20문제: 저장된 문제 20개', all_quiz >= 20, all_quiz)
+
+        # 15·20문항은 타임아웃을 40초로 늘려 짧은 타임아웃에서도 완주
+        pg.evaluate('() => window.HMS.setAiTimeout(700)')
+        timeout_state['delay'] = 1.8
+        go_home(pg)
+        pg.click('.hero .count-chip[data-n="5"]')
+        pg.wait_for_timeout(200)
+        pg.click('[data-act="start-review-all"]')
+        pg.wait_for_function("() => { const s = window.HMS.getState(); return (s.gen && s.gen.stage === 'error'); }", timeout=12000)
+        st = state(pg)
+        check('5문제: 짧은 타임아웃이면 중단', st and st['gen'] and st['gen']['stage'] == 'error', st and st['gen'])
+        pg.click('.appbar [data-act="gen-cancel"]')
+        pg.wait_for_timeout(400)
+        go_home(pg)
+        pg.click('.hero .count-chip[data-n="20"]')
+        pg.wait_for_timeout(200)
+        pg.click('[data-act="start-review-all"]')
+        pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=15000)
+        st = state(pg)
+        check('20문제: 40초 타임아웃으로 완주', st and st['session'] and st['session']['total'] == 20, st and st['session'])
+        pg.click('.appbar [data-act="exit-session"]')
+        pg.wait_for_timeout(300)
+        timeout_state['delay'] = 0
+        pg.evaluate('() => window.HMS.setAiTimeout(22000)')
+        pg.wait_for_timeout(2200)
+
+        # 새로고침 후에도 선택값 유지
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(500)
+        st = state(pg)
+        check('새로고침 후 20문제 유지', st and st['reviewCount'] == 20, st and st['reviewCount'])
+        check('새로고침 후 칩 표시', pg.eval_on_selector_all('.hero .count-chip.on', 'els => els.map(e => e.textContent)') == ['20문제'])
+        pg.click('.hero .count-chip[data-n="10"]')
+        pg.wait_for_timeout(250)
+
+        # 저장된 문제로 바로 복습도 선택 수 반영
+        pg.click('[data-act="start-mixed"]')
+        pg.wait_for_timeout(400)
+        st = state(pg)
+        check('저장된 문제: 10문제 세션', st and st['session'] and st['session']['mode'] == 'mixed' and st['session']['total'] == 10, st and st['session'])
+        pg.click('.appbar [data-act="exit-session"]')
+        pg.wait_for_timeout(350)
+
         # ---------- 6. 카테고리 복습 ----------
         pg.click('.tab[data-view="library"]')
         pg.wait_for_timeout(300)
         pg.locator('.deck').first.click()
         pg.wait_for_timeout(350)
         check('카테고리 복습 버튼', pg.locator('[data-act="start-review-deck"]').count() == 1)
+        check('카테고리 상세: 문제 수 칩 4개', pg.locator('.detail-hero .count-chip').count() == 4, pg.locator('.detail-hero .count-chip').count())
+        check('카테고리 상세: 10문제 선택', pg.eval_on_selector_all('.detail-hero .count-chip.on', 'els => els.map(e => e.textContent)') == ['10문제'])
         before = len(captured)
         pg.click('[data-act="start-review-deck"]')
         pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=15000)
@@ -688,13 +832,16 @@ def main():
         pg2.reload(wait_until='networkidle')
         pg2.wait_for_timeout(400)
         calls_before = len(captured)
+        pg2.click('.hero .count-chip[data-n="5"]')
+        pg2.wait_for_timeout(200)
         pg2.click('[data-act="start-review-all"]')
         pg2.wait_for_timeout(700)
         st2 = state(pg2)
         check('키 없음: 로컬 복습 세션', st2 and st2['session'] and st2['session']['mode'] == 'review', st2 and st2['session'])
+        check('키 없음: 선택한 5문제 이내', st2 and st2['session'] and 3 <= st2['session']['total'] <= 5, st2 and st2['session']['total'])
         check('키 없음: AI 호출 0', len(captured) == calls_before, len(captured) - calls_before)
         check('키 없음: 안내 토스트', '키 없이' in (st2 or {}).get('lastToast', '') or '차단' in (st2 or {}).get('lastToast', ''), (st2 or {}).get('lastToast'))
-        check('키 없음: 문제 생성됨', len(db_of(pg2)['decks'][0]['quizzes']) >= 4, len(db_of(pg2)['decks'][0]['quizzes']))
+        check('키 없음: 문제 생성됨', len(db_of(pg2)['decks'][0]['quizzes']) >= 3, len(db_of(pg2)['decks'][0]['quizzes']))
         check('키 없음: 페이지 예외 0', len(errs2) == 0, errs2[:2])
         ctx2.close()
 
@@ -990,7 +1137,7 @@ def run_pwa_section(browser):
     sw = pg.evaluate("async () => { const r = await navigator.serviceWorker.ready; return !!r.active; }")
     check('서비스 워커 활성', sw is True, sw)
     cache_names = pg.evaluate("async () => await caches.keys()")
-    check('서비스 워커 캐시 버전 hms-v2.0.0', any(c == 'hms-v2.0.0' for c in cache_names), cache_names)
+    check('서비스 워커 캐시 버전 hms-v2.1.0', any(c == 'hms-v2.1.0' for c in cache_names), cache_names)
     ctx.set_offline(True)
     pg.reload(wait_until='domcontentloaded')
     pg.wait_for_timeout(900)
@@ -1007,7 +1154,7 @@ def run_pwa_section(browser):
     dl.value.save_as(path)
     payload = json.load(open(path, encoding='utf-8'))
     check('평문 백업 data.decks', isinstance(payload.get('data', {}).get('decks'), list))
-    check('평문 백업 appVersion 2.0.0', payload.get('appVersion') == '2.0.0', payload.get('appVersion'))
+    check('평문 백업 appVersion 2.1.0', payload.get('appVersion') == '2.1.0', payload.get('appVersion'))
     check('PWA 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 

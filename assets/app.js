@@ -1,6 +1,13 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v2.1.0 (복습 문제 수 선택)
+   - 복습을 시작할 때 5·10·15·20문제 중에서 고를 수 있습니다. 홈 히어로와 카테고리 상세에 같은 칩 줄이 있고,
+     마지막으로 고른 값은 settings(localStorage)에 기억해 다음에도 그 수로 시작합니다(기본 10문제).
+   - 선택한 수만큼 AI 출제 프롬프트가 문항을 요청하고, 세션도 그 수까지 담습니다. 저장된 문제 복습·키 없는 로컬 출제도
+     보유 문항이 모자라면 가능한 최대치까지만 담습니다.
+   - 15·20문제처럼 많은 문항은 응답이 길어지므로 AI 타임아웃을 문항 수에 맞춰 늘립니다(5·10문제 22초, 15·20문제 40초).
+
    v2.0.0 (나만의 지식 허브 + 전체 지식 교차 복습)
    - 지식 추가는 "지식만 쌓는" 흐름으로 가볍게: AI 호출 1번(가벼운 Flash 모델)으로 카테고리 배정 + 요약 + 지식 노트만 받고,
      카드·퀴즈는 만들지 않습니다. 확인 화면에서 고친 뒤 [지식 허브에 저장]을 누르면 추가 AI 호출 없이 즉시 저장됩니다.
@@ -63,7 +70,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '2.0.0';
+  var APP_VERSION = '2.1.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -205,8 +212,12 @@
   var modelNotice = '';     // 설정 화면 모델 안내 문구
 
   var db = null;        // { version, decks, srs, log, daily, hospitals }
-  var settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false };
+  var settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false, reviewCount: 10 };
   var apiKey = '';
+
+  /* v2.1.0 복습 문제 수 — 홈·카테고리에서 고른 값을 settings(localStorage)에 기억합니다. */
+  var REVIEW_COUNTS = [5, 10, 15, 20];
+  var REVIEW_COUNT_DEFAULT = 10;
 
   function normalizeNote(n) {
     if (!n) return n;
@@ -234,7 +245,7 @@
     if (!db.daily) db.daily = {};
     if (!Array.isArray(db.hospitals)) db.hospitals = [];
     migrate();
-    try { settings = Object.assign({ model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }; }
+    try { settings = Object.assign({ model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false, reviewCount: 10 }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false, reviewCount: 10 }; }
     dynamicModels = Array.isArray(settings.models) ? settings.models.slice(0, 80) : [];
     apiKey = localStorage.getItem(API_KEY) || '';
     pinRecord = readPinRecord();
@@ -262,6 +273,25 @@
   function hasPin() { return !!pinRecord; }
   function offlineMode() { return !!settings.offlineOnly; }
   function maskOn() { return !!settings.privacyMask; }
+
+  /* ---------- v2.1.0 복습 문제 수 ---------- */
+  function reviewCountValue() {
+    var n = Number(settings.reviewCount);
+    return REVIEW_COUNTS.indexOf(n) >= 0 ? n : REVIEW_COUNT_DEFAULT;
+  }
+  /* 문항이 많을수록 응답이 길어지므로 AI 타임아웃을 문항 수에 맞춰 둡니다. */
+  function reviewCountTimeout(n) { return Number(n) >= 15 ? 40000 : AI_TIMEOUT_MS; }
+  /* 고른 문제 수를 저장하고 화면의 칩 표시만 바꿉니다(다시 그리지 않아 스크롤·뒤로가기가 그대로). */
+  function applyReviewCount(n) {
+    if (REVIEW_COUNTS.indexOf(n) < 0) return;
+    settings.reviewCount = n;
+    persistSettings();
+    Array.prototype.forEach.call(document.querySelectorAll('.count-chip'), function (b) {
+      var on = Number(b.getAttribute('data-n')) === n;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  }
 
   function cryptoOk() {
     return typeof crypto !== 'undefined' && !!crypto.subtle &&
@@ -1101,6 +1131,16 @@
     '</button>';
   }
 
+  function countPickerHtml(theme) {
+    var cur = reviewCountValue();
+    var h = '<div class="count-row' + (theme === 'hero' ? ' on-hero' : '') + '" role="group" aria-label="복습 문제 수">' +
+      '<span class="count-lbl">문제 수</span>';
+    REVIEW_COUNTS.forEach(function (n) {
+      h += '<button class="count-chip' + (n === cur ? ' on' : '') + '" data-act="review-count" data-n="' + n + '" aria-pressed="' + (n === cur ? 'true' : 'false') + '">' + n + '문제</button>';
+    });
+    return h + '</div>';
+  }
+
   function heroEmpty() {
     return '<section class="hero fade-in">' +
       '<div class="hero-top"><div style="flex:1;min-width:0">' +
@@ -1137,6 +1177,7 @@
         '</div>' +
       '</div>' +
       '<button class="hero-btn" data-act="start-review-all">' + icon('sparkles', 18) + '전체 지식 복습 시작</button>' +
+      countPickerHtml('hero') +
       '<div class="hero-tools">' +
         '<button class="hero-tool" data-act="start-mixed">' + icon('play', 14) + '저장된 문제로 바로 복습</button>' +
         '<button class="hero-tool" data-act="start-review-all">' + icon('refresh', 14) + '새 문제로 다시 출제</button>' +
@@ -1215,7 +1256,8 @@
       sub: db.decks.length + '개 카테고리 · 지식 노트 ' + notes + '개 · 메모 ' + memoCount() + '개',
       actions: '<button class="iconbtn accent" data-act="nav" data-view="add" aria-label="지식 추가">' + icon('plus', 20) + '</button>'
     });
-    h += '<button class="btn primary" style="margin-top:10px" data-act="add-knowledge">' + icon('plus', 17) + '지식 추가</button>';
+    h += '<button class="btn primary" style="margin-top:10px" data-act="add-knowledge">' + icon('plus', 17) + '지식 추가</button>' +
+      '<button class="btn ghost" style="margin-top:8px;font-size:13.5px" data-act="export-knowledge">' + icon('download', 17) + '전체 지식 다운로드</button>';
     if (!db.decks.length) {
       return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 내 지식이 없어요</b><span>업무 메모나 회의록을 붙여넣어 첫 카테고리를 만들어 보세요.</span>' +
         '<button class="btn primary" style="margin-top:14px" data-act="add-knowledge">지식 추가하기</button></div>';
@@ -1530,6 +1572,7 @@
         '<button class="btn primary" data-act="start-review-deck" data-deck="' + deck.id + '"' + ((deck.notes || []).length || (deck.memos || []).length ? '' : ' disabled') + '>' + icon('sparkles', 16) + '이 카테고리 복습하기</button>' +
         '<button class="btn ghost" data-act="start-deck-mixed" data-deck="' + deck.id + '"' + (items.length ? '' : ' disabled') + '>' + icon('play', 16) + '저장된 문제로 복습</button>' +
       '</div>' +
+      countPickerHtml('deck') +
       '<p class="help" style="margin-top:10px">노트 ' + deck.notes.length + '개 · 메모 ' + (deck.memos || []).length + '개 · 카드 ' + deck.cards.length + '개 · 숙련도 ' + mastery.pct + '% (' + mastery.total + '개 항목 중 ' + mastery.done + '개를 장기 기억으로)</p>' +
       '<p class="help">복습은 이 카테고리의 지식 노트에서 매번 새 문제로 출제합니다.</p>' +
     '</div>';
@@ -1748,7 +1791,7 @@
       var cls = i < g.step ? 'done' : (i === g.step ? 'run' : '');
       h += '<div class="step ' + cls + '"><span class="sd">' + (i < g.step ? '✓' : '') + '</span>' + s + '</div>';
     });
-    h += '</div><p class="help" style="text-align:center;margin-top:12px">쌓인 지식 노트 전체에서 매번 다른 조합으로 6~8문항을 만듭니다. 보통 3~10초 걸립니다.</p>';
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">쌓인 지식 노트 전체에서 매번 다른 조합으로 ' + (g.count || reviewCountValue()) + '문항을 만듭니다. 보통 3~10초 걸립니다.</p>';
     return h;
   }
 
@@ -1967,11 +2010,25 @@
       });
     }
     pool = pool || [];
+    /* v2.1.0 복습 문제 수 — 고른 수만큼 세션에 담습니다. 저장된 문제 복습은 예정된 항목을 먼저 넣고 모자란 만큼 저장된 문제에서 채웁니다. */
+    var want = Number(opts.count) > 0 ? Number(opts.count) : 0;
+    if (want && (opts.mode === 'mixed' || opts.mode === 'deck' || opts.mode === 'quiz' || opts.mode === 'cards')) {
+      var have = {};
+      pool.forEach(function (it) { have[it.key] = true; });
+      var deckPool = opts.deckId && deckById(opts.deckId) ? itemsOfDeck(deckById(opts.deckId)) : allItems();
+      if (opts.mode === 'cards') deckPool = deckPool.filter(function (it) { return it.kind === 'card'; });
+      if (opts.mode === 'quiz') deckPool = deckPool.filter(function (it) { return isQuizKind(it.kind); });
+      shuffle(deckPool).forEach(function (it) {
+        if (pool.length >= want || have[it.key]) return;
+        have[it.key] = true;
+        pool.push(it);
+      });
+    }
     if (!pool.length) {
       toast(opts.mode === 'weak' ? '아직 약점 항목이 없어요. 퀴즈를 먼저 풀어 보세요.' : '복습할 항목이 없어요.', true);
       return;
     }
-    // 유형을 섞어서(교차학습) 배치하고, 한 세션은 최대 12개
+    // 유형을 섞어서(교차학습) 배치하고, 한 세션은 고른 문제 수(없으면 12개)까지
     pool = shuffle(pool);
     var byKind = { card: [], ox: [], blank: [], mc: [], scenario: [], note: [] };
     pool.forEach(function (it) { if (byKind[it.kind]) byKind[it.kind].push(it); });
@@ -1979,7 +2036,7 @@
     var kinds = ['card', 'ox', 'blank', 'mc', 'scenario', 'note'].filter(function (k) { return byKind[k].length; });
     var idxMap = {};
     kinds.forEach(function (k) { idxMap[k] = 0; });
-    var limit = Math.min(12, pool.length);
+    var limit = Math.min(want || 12, pool.length);
     var guard = 0;
     while (queue.length < limit && guard < 500) {
       guard += 1;
@@ -2317,15 +2374,16 @@
   }
 
   /* generateContent 한 번 호출 — 결과를 상태 객체로 돌려줍니다(예외로 던지지 않음). */
-  async function geminiGenerate(model, bodyReq) {
+  async function geminiGenerate(model, bodyReq, ms) {
     var out = { ok: false };
+    var limitMs = Number(ms) || AI_TIMEOUT_MS;
     try {
       out.res = await withAiTimeout(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
-        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) }, limitMs);
     } catch (e) {
       if (e && e.hmsTimeout) {
         out.timeout = true;
-        out.error = new Error('AI 응답이 ' + Math.round(AI_TIMEOUT_MS / 1000) + '초 안에 오지 않아 중단했어요. 잠시 후 다시 시도하거나 설정에서 다른 모델을 골라 주세요.');
+        out.error = new Error('AI 응답이 ' + Math.round(limitMs / 1000) + '초 안에 오지 않아 중단했어요. 잠시 후 다시 시도하거나 설정에서 다른 모델을 골라 주세요.');
         out.error.timeout = true;
         return out;
       }
@@ -2508,7 +2566,7 @@
       '- sourceQuote에는 근거 노트의 원문 문장을 글자 그대로 넣으세요.',
       sources.map(function (x) { return '- noteId: ' + x.id + ' | categoryId: ' + x.deckId + ' | ' + x.deckTitle + ' · ' + x.title; }).join('\n'),
       '',
-      '[분량] ' + (count || 7) + '문항 (6~8문항). 유형과 카테고리를 골고루 섞으세요.',
+      '[분량] 정확히 ' + (count || REVIEW_COUNT_DEFAULT) + '문항. 유형(ox·mc·blank·scenario)과 카테고리를 골고루 섞고, 문제마다 각도를 다르게 하세요.',
       '',
       '[내 지식 노트]',
       corpus
@@ -2580,7 +2638,8 @@
     db.decks.forEach(function (d) { (d.quizzes || []).forEach(function (q) { seen[String(q.q).trim()] = true; }); });
     var arr = raw && Array.isArray(raw.items) ? raw.items : [];
     var out = [];
-    arr.slice(0, Math.max(8, count || 8)).forEach(function (v) {
+    var cap = Number(count) > 0 ? Number(count) : 8;
+    arr.slice(0, cap).forEach(function (v) {
       if (!v) return;
       var src = byId[String(v.noteId || '').trim()];
       if (!src) return;                       // 저장된 내 지식과 연결되지 않는 문항은 버립니다.
@@ -2624,9 +2683,10 @@
     return 'Gemini 요청에 실패했어요 (HTTP ' + status + '). ' + (msg || '');
   }
 
-  async function callGemini(prompt, schema, temperature) {
+  async function callGemini(prompt, schema, temperature, timeoutMs) {
     if (offlineMode()) throw new Error('외부 전송 차단 모드가 켜져 있어 AI 호출을 보내지 않았어요.');
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
+    var aiMs = Number(timeoutMs) || AI_TIMEOUT_MS;   // v2.1.0: 문항이 많은 출제는 더 길게 기다립니다.
 
     /* 모델마다 본문을 새로 만듭니다 — 2.5 Flash 계열에만 thinkingBudget 0을 넣고, 거절되면 빼고 다시 보냅니다. */
     var noThinking = false;
@@ -2677,7 +2737,7 @@
       tried[model] = true;
       attempts += 1;
 
-      var r = await geminiGenerate(model, buildBody(model));
+      var r = await geminiGenerate(model, buildBody(model), aiMs);
 
       if (r.ok) {
         if (model !== original && model404) {
@@ -2766,8 +2826,9 @@
   }
 
   /* v2.0.0 복습: 저장된 지식 전체(또는 선택 카테고리)에서 매번 새 문제 세트 */
-  async function generateReviewQuestions(scopeDeckId) {
+  async function generateReviewQuestions(scopeDeckId, count) {
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
+    var want = REVIEW_COUNTS.indexOf(Number(count)) >= 0 ? Number(count) : reviewCountValue();
     var scoped = scopeDeckId && scopeDeckId !== 'all';
     var decks = scoped
       ? [deckById(scopeDeckId)].filter(Boolean)
@@ -2793,8 +2854,8 @@
     }).join('\n\n');
     var avoid = recentQuestionList(scopeDeckId);
 
-    var raw = await callGemini(buildReviewPrompt(corpus, avoid, picked, 7), REVIEW_SCHEMA, 0.95);
-    var items = normalizeReview(raw, picked, 7);
+    var raw = await callGemini(buildReviewPrompt(corpus, avoid, picked, want), REVIEW_SCHEMA, 0.95, reviewCountTimeout(want));
+    var items = normalizeReview(raw, picked, want);
     if (!items.length) throw new Error('저장된 지식과 연결되는 문제를 만들지 못했어요. 조금 뒤 다시 시도해 주세요.');
 
     var created = [];
@@ -2816,7 +2877,8 @@
   }
 
   /* 키가 없거나 외부 전송 차단 모드일 때 — 저장된 노트로 로컬 문제를 만듭니다. */
-  function localReviewQuestions(scopeDeckId) {
+  function localReviewQuestions(scopeDeckId, count) {
+    var want = REVIEW_COUNTS.indexOf(Number(count)) >= 0 ? Number(count) : reviewCountValue();
     var scoped = scopeDeckId && scopeDeckId !== 'all';
     var decks = scoped
       ? [deckById(scopeDeckId)].filter(Boolean)
@@ -2831,15 +2893,20 @@
     });
     var created = [];
     var plan = [];
-    shuffle(sources).forEach(function (src, i) {
+    var planSeen = {};
+    shuffle(sources).forEach(function (src) {
       var points = String(src.body || '').split(/(?<=[.!?])\s+/).map(function (x) { return x.trim(); }).filter(function (x) { return x.length >= 8; });
       if (!points.length) points = [src.body || src.title];
-      plan.push({ src: src, point: points[i % points.length], mode: 'blank' });
-      if (points.length > 1 || !NUM_TOKEN.test(points[0])) {
-        plan.push({ src: src, point: points[(i + 1) % points.length], mode: 'ox' });
-      }
+      /* v2.1.0: 한 노트의 문장을 빈칸·O/X로 번갈아 돌려 고른 문제 수만큼 채웁니다(같은 문장·유형은 한 번만). */
+      points.slice(0, 12).forEach(function (pt, pi) {
+        var mode = pi % 2 === 0 ? 'blank' : 'ox';
+        var sig = src.id + '|' + mode + '|' + pt;
+        if (planSeen[sig]) return;
+        planSeen[sig] = true;
+        plan.push({ src: src, point: pt, mode: mode });
+      });
     });
-    shuffle(plan).slice(0, 8).forEach(function (job, i) {
+    shuffle(plan).slice(0, want).forEach(function (job, i) {
       var s = job.src;
       var deck = deckById(s.deckId);
       if (!deck) return;
@@ -3073,7 +3140,11 @@
   }
 
   function downloadJson(text, name) {
-    var blob = new Blob([text], { type: 'application/json' });
+    downloadText(text, name, 'application/json');
+  }
+
+  function downloadText(text, name, mime) {
+    var blob = new Blob([text], { type: mime || 'text/plain;charset=utf-8' });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url;
@@ -3082,6 +3153,129 @@
     a.click();
     a.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+  }
+
+  /* ============================================================
+     v2.1.0 전체 지식 다운로드 — PC에서 보기·편집하기 좋은 워드(.doc) / 마크다운(.md)
+     ============================================================ */
+  function knowledgeDeckList() {
+    return db.decks.map(function (d) {
+      return { deck: d, notes: (d.notes || []), memos: (d.memos || []) };
+    }).filter(function (x) { return x.notes.length || x.memos.length; });
+  }
+  function knowledgeCounts() {
+    var decks = knowledgeDeckList(), notes = 0, memos = 0;
+    decks.forEach(function (x) { notes += x.notes.length; memos += x.memos.length; });
+    return { decks: decks.length, notes: notes, memos: memos };
+  }
+  function knowledgeStamp() {
+    var now = new Date();
+    return now.getFullYear() + '-' + pad(now.getMonth() + 1) + '-' + pad(now.getDate()) +
+      ' ' + pad(now.getHours()) + ':' + pad(now.getMinutes());
+  }
+  /* 노트의 핵심 포인트 — 없으면 빈칸 표시를 벗긴 문장 줄로 대신합니다. */
+  function notePointList(note) {
+    var pts = (note.keyPoints && note.keyPoints.length) ? note.keyPoints : noteLines(note).map(function (l) { return String(l).replace(/\{\{|\}\}/g, ''); });
+    return pts.map(function (p) { return String(p || '').trim(); }).filter(Boolean);
+  }
+  function docEsc(t) { return esc(t == null ? '' : t).replace(/\r?\n/g, '<br>'); }
+
+  function buildKnowledgeDoc() {
+    var cnt = knowledgeCounts();
+    var out = [];
+    out.push('<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">');
+    out.push('<head><meta charset="utf-8"><title>병원경영스터디 전체 지식</title>');
+    out.push('<style>' +
+      '@page{size:A4;margin:2cm 1.8cm}' +
+      'body{font-family:"맑은 고딕","Malgun Gothic","Apple SD Gothic Neo",sans-serif;color:#1E293B;font-size:11pt;line-height:1.65}' +
+      'h1{font-size:20pt;color:#0F172A;margin:0 0 6pt}' +
+      '.meta{color:#64748B;font-size:9.5pt;margin:0 0 18pt}' +
+      'h2{font-size:15pt;color:#4338CA;margin:26pt 0 8pt;padding-bottom:6pt;border-bottom:1.5pt solid #C7D2FE}' +
+      'h3{font-size:12.5pt;color:#1E293B;margin:14pt 0 5pt}' +
+      '.sum{margin:0 0 8pt;padding:8pt 12pt;background:#F8FAFC;border-left:3pt solid #4F46E5;color:#334155;font-weight:bold}' +
+      'ul{margin:4pt 0 8pt 16pt;padding:0} li{margin:2pt 0}' +
+      '.memo{margin:8pt 0 12pt;padding:9pt 12pt;background:#F1F5F9;border:1pt solid #E2E8F0;color:#475569;font-size:10pt}' +
+      '.memo .t{font-weight:bold;color:#334155;display:block;margin-bottom:2pt}' +
+      'hr{border:0;border-top:1pt solid #E2E8F0;margin:18pt 0}' +
+      '</style></head><body>');
+    out.push('<h1>병원경영스터디 전체 지식</h1>');
+    out.push('<p class="meta">생성일 ' + knowledgeStamp() + ' · 카테고리 ' + cnt.decks + '개 · 지식 노트 ' + cnt.notes + '개 · 원문 메모 ' + cnt.memos + '개 · 앱 버전 ' + APP_VERSION + '</p>');
+    if (!cnt.decks) out.push('<p>저장된 지식이 없습니다.</p>');
+    knowledgeDeckList().forEach(function (x, xi) {
+      if (xi) out.push('<hr>');
+      out.push('<h2>' + esc(x.deck.title) + '</h2>');
+      x.notes.forEach(function (n) {
+        out.push('<h3>' + esc(n.title || '지식 노트') + '</h3>');
+        if (n.summary) out.push('<blockquote class="sum">' + docEsc(n.summary) + '</blockquote>');
+        var pts = notePointList(n);
+        if (pts.length) out.push('<ul>' + pts.map(function (p) { return '<li>' + docEsc(p) + '</li>'; }).join('') + '</ul>');
+      });
+      x.memos.forEach(function (m) {
+        out.push('<div class="memo"><span class="t">원문 메모 · ' + esc(m.title || '메모') +
+          (m.addedAt ? ' (' + esc(String(m.addedAt).slice(0, 10)) + ')' : '') + '</span>' + docEsc(m.text || '') + '</div>');
+      });
+    });
+    out.push('</body></html>');
+    return out.join('\n');
+  }
+
+  function buildKnowledgeMarkdown() {
+    var cnt = knowledgeCounts();
+    var out = [];
+    out.push('# 병원경영스터디 전체 지식');
+    out.push('');
+    out.push('생성일 ' + knowledgeStamp() + ' · 카테고리 ' + cnt.decks + '개 · 지식 노트 ' + cnt.notes + '개 · 원문 메모 ' + cnt.memos + '개');
+    out.push('');
+    knowledgeDeckList().forEach(function (x) {
+      out.push('## ' + x.deck.title);
+      out.push('');
+      x.notes.forEach(function (n) {
+        out.push('### ' + (n.title || '지식 노트'));
+        out.push('');
+        if (n.summary) { out.push('> ' + String(n.summary).replace(/\r?\n/g, ' ')); out.push(''); }
+        var pts = notePointList(n);
+        if (pts.length) { pts.forEach(function (p) { out.push('- ' + p); }); out.push(''); }
+      });
+      x.memos.forEach(function (m) {
+        out.push('#### 원문 메모 · ' + (m.title || '메모'));
+        out.push('');
+        String(m.text || '').split(/\r?\n/).forEach(function (line) { out.push('> ' + line); });
+        out.push('');
+      });
+      out.push('---');
+      out.push('');
+    });
+    return out.join('\n');
+  }
+
+  function openKnowledgeExport() {
+    var cnt = knowledgeCounts();
+    if (!cnt.decks) { toast('아직 저장된 지식이 없어요.', true); return; }
+    var pre = uiSnapshot();
+    modalEl.innerHTML = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="전체 지식 다운로드">' +
+      '<h3>전체 지식 다운로드</h3>' +
+      '<p>PC에서 바로 열어 보고 고쳐 쓸 수 있는 두 가지 형식이에요. 카테고리 ' + cnt.decks + '개 · 지식 노트 ' + cnt.notes + '개 · 원문 메모 ' + cnt.memos + '개가 담깁니다.</p>' +
+      (maskOn() ? '<div class="note-box" style="margin-top:10px"><span class="ic">' + icon('info', 16) + '</span><div>민감정보 가리기가 켜져 있어도, 내려받는 파일에는 <b>편집용 원문</b>이 그대로 담깁니다. 남에게 보낼 파일이라면 확인 후 저장해 주세요.</div></div>' : '') +
+      '<div class="confirm-cta" style="margin-top:12px">' +
+        '<button class="btn primary" data-act="export-doc">' + icon('file', 16) + '워드 문서(.doc)</button>' +
+        '<button class="btn ghost" data-act="export-md">' + icon('note', 16) + '마크다운(.md)</button>' +
+        '<button class="btn ghost sm" data-act="export-cancel">취소</button>' +
+      '</div></div></div>';
+    pushNav(pre);
+  }
+  function exportKnowledgeDoc() {
+    var cnt = knowledgeCounts();
+    if (!cnt.decks) { toast('아직 저장된 지식이 없어요.', true); return; }
+    downloadText(buildKnowledgeDoc(), '병원경영스터디_전체지식_' + today() + '.doc', 'application/msword;charset=utf-8');
+    closeModal();
+    toast('워드 문서로 전체 지식을 내려받았어요.');
+  }
+  function exportKnowledgeMd() {
+    var cnt = knowledgeCounts();
+    if (!cnt.decks) { toast('아직 저장된 지식이 없어요.', true); return; }
+    downloadText('\ufeff' + buildKnowledgeMarkdown(), '병원경영스터디_전체지식_' + today() + '.md', 'text/markdown;charset=utf-8');
+    closeModal();
+    toast('마크다운으로 전체 지식을 내려받았어요.');
   }
 
   function setErrText(id, msg) { var el = document.getElementById(id); if (el) el.textContent = msg || ''; }
@@ -3271,16 +3465,17 @@
         }
         break;
       }
-      case 'start-mixed': startSession({ mode: 'mixed' }); break;
+      case 'start-mixed': startSession({ mode: 'mixed', count: reviewCountValue() }); break;
       case 'start-all': startSession({ mode: 'all' }); break;
       case 'start-all-cards': startSession({ mode: 'cards' }); break;
       case 'start-weak': startSession({ mode: 'weak' }); break;
       case 'start-types': startSession({ mode: 'types' }); break;
-      case 'start-deck-mixed': startSession({ mode: 'deck', deckId: el.getAttribute('data-deck') }); break;
+      case 'start-deck-mixed': startSession({ mode: 'deck', deckId: el.getAttribute('data-deck'), count: reviewCountValue() }); break;
       case 'start-deck-cards': startSession({ mode: 'cards', deckId: el.getAttribute('data-deck') }); break;
       case 'start-deck-quiz': startSession({ mode: 'quiz', deckId: el.getAttribute('data-deck') }); break;
       case 'start-review-all': startReview('all'); break;
       case 'start-review-deck': startReview(el.getAttribute('data-deck') || 'all'); break;
+      case 'review-count': applyReviewCount(Number(el.getAttribute('data-n'))); break;
 
       case 'variant-all': startReview('all'); break;
       case 'variant-deck': startReview(el.getAttribute('data-deck') || 'all'); break;
@@ -3426,6 +3621,9 @@
       case 'test-key': testConnection(); break;
       case 'fetch-models': loadModels(); break;
       case 'export-open': openExportDialog(); break;
+      case 'export-knowledge': openKnowledgeExport(); break;
+      case 'export-doc': exportKnowledgeDoc(); break;
+      case 'export-md': exportKnowledgeMd(); break;
       case 'export-enc': {
         var exp1 = document.getElementById('expPw'), exp2 = document.getElementById('expPw2');
         var pw1 = exp1 ? exp1.value : '', pw2 = exp2 ? exp2.value : '';
@@ -3733,12 +3931,13 @@
   function startReview(scope) {
     var sc = scope || 'all';
     var deck = sc !== 'all' ? deckById(sc) : null;
+    var count = reviewCountValue();
     if (!hasKnowledge()) { toast('먼저 내 업무 메모를 추가해 주세요.', true); return; }
 
     if (offlineMode() || !apiKey) {
-      var items = localReviewQuestions(sc);
+      var items = localReviewQuestions(sc, count);
       if (!items) return;
-      startSession({ mode: 'review', items: items, scope: sc, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
+      startSession({ mode: 'review', items: items, scope: sc, count: count, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
       toast((offlineMode() ? '외부 전송 차단 모드 — ' : '키 없이 ') + '저장된 지식으로 ' + items.length + '문제를 만들었어요.');
       return;
     }
@@ -3746,7 +3945,7 @@
     var pre = uiSnapshot();
     var inInner = ui.view === 'gen' || ui.view === 'study';
     ui.session = null;
-    ui.gen = { scope: sc, step: 0, stage: 'loading', error: '' };
+    ui.gen = { scope: sc, count: count, step: 0, stage: 'loading', error: '' };
     ui.view = 'gen';
     if (modalEl) modalEl.innerHTML = '';
     render();
@@ -3756,9 +3955,9 @@
     timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 1; render(); } }, 1100));
     timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 2; render(); } }, 2800));
 
-    generateReviewQuestions(sc).then(function (items) {
+    generateReviewQuestions(sc, count).then(function (items) {
       timers.forEach(clearTimeout);
-      startSession({ mode: 'review', items: items, scope: sc, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
+      startSession({ mode: 'review', items: items, scope: sc, count: count, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
       toast('저장된 지식에서 ' + items.length + '문제를 새로 만들었어요.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
@@ -4435,6 +4634,8 @@
         navIndex: navIndex, navDepth: navStack.length, tabs: TABS.map(function (t) { return t.label; }),
         pinStored: (function () { try { return localStorage.getItem(PIN_KEY) || ''; } catch (e) { return ''; } })(),
         offlineMode: offlineMode(), privacyMask: maskOn(),
+        reviewCount: reviewCountValue(), reviewCounts: REVIEW_COUNTS.slice(), aiTimeout: AI_TIMEOUT_MS,
+        knowledge: knowledgeCounts(),
         keyDisplay: apiKey ? dispMasked(apiKey) : '',
         interpQuestion: ui.add.interp ? (ui.add.interp.clarificationQuestion || '') : '',
         session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null,

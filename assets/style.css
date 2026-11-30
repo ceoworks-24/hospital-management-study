@@ -431,6 +431,23 @@ a{color:var(--indigo-dark)}
 }
 .hero-tool:hover{background:rgba(255,255,255,.22)}
 .hero-tool:active{transform:scale(.985)}
+/* ---------- v2.1.0: 복습 문제 수 칩 ---------- */
+.count-row{display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:10px}
+.count-row .count-lbl{font-size:11px; font-weight:800; color:var(--slate-500); flex:none; letter-spacing:-0.01em}
+.count-chip{
+  border:1px solid var(--slate-200); background:#fff; color:var(--slate-600);
+  font-size:11.5px; font-weight:800; letter-spacing:-0.02em; padding:7px 11px; border-radius:99px;
+  cursor:pointer; font-variant-numeric:tabular-nums;
+  transition:background .15s, border-color .15s, color .15s, transform .12s;
+}
+.count-chip:hover{border-color:var(--indigo-line)}
+.count-chip:active{transform:scale(.96)}
+.count-chip.on{background:var(--indigo); border-color:var(--indigo); color:#fff; box-shadow:0 4px 10px -6px rgba(79,70,229,.8)}
+.count-row.on-hero{position:relative; z-index:1; margin-top:10px}
+.count-row.on-hero .count-lbl{color:rgba(255,255,255,.78)}
+.count-row.on-hero .count-chip{background:rgba(255,255,255,.14); border-color:rgba(255,255,255,.28); color:#fff}
+.count-row.on-hero .count-chip:hover{background:rgba(255,255,255,.22)}
+.count-row.on-hero .count-chip.on{background:#fff; border-color:#fff; color:var(--indigo-dark); box-shadow:0 6px 14px -8px rgba(15,23,42,.7)}
 .src{margin-top:10px; border-left:3px solid var(--indigo-line); padding:7px 10px; background:#fff; border-radius:0 10px 10px 0; font-size:11.5px; line-height:1.55; color:var(--slate-600); font-weight:600}
 .src .lbl{display:block; font-size:10px; font-weight:820; color:var(--indigo); margin-bottom:2px}
 .src .q{color:var(--slate-700)}
