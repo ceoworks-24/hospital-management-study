@@ -1,6 +1,15 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v2.2.1 (AI 타임아웃 자동 우회 · 속도 개선)
+   - "AI 응답이 22초 안에 오지 않아 중단했어요"가 잦던 문제를 고쳤습니다. 기본 모델을 가장 가벼운 gemini-2.5-flash-lite로 바꾸고,
+     모델 순위도 gemini-2.5-flash-lite → gemini-2.0-flash → gemini-2.5-flash → gemini-2.0-flash-lite 순으로 빠른 모델부터 세웁니다.
+     예전 기본 모델(gemini-2.5-flash)이 설정에 남아 있으면 앱을 열 때 한 번만 더 빠른 기본 모델로 옮기고 설정 화면에 안내합니다.
+   - 한 모델을 오래 기다리지 않도록 단일 시도 타임아웃을 12초로 줄이고(15·20문항 복습만 20초),
+     타임아웃(AbortError)을 일시 지연(transient)으로 보아 곧바로 다음 빠른 모델로 자동 우회합니다(요청당 최대 3회 시도).
+     우회에 성공하면 '응답이 지연되어 빠른 모델(xxx)로 연결했어요' 토스트를 띄우고, 모든 모델이 지연될 때만 안내 문구를 보여 줍니다.
+   - 503·429 혼잡 우회(같은 모델 1회 재시도 → 다음 모델), thinkingConfig 자동 제외, 404 모델 폴백은 그대로입니다.
+
    v2.2.0 (병원 막 메모 AI 매칭 · 신규 병원 자동 추가 · 히스토리 구조화)
    - 병원 탭 상단 [+ 히스토리 추가](앱바 + · 본문 버튼)에서 병원을 미리 정하지 않고 막 적은 메모를 그대로 붙여넣습니다.
    - [AI로 정리해 보기]는 AI 호출 1번으로 ① 등록된 병원 목록(hospitals)과 비교해 가장 맞는 기존 병원(matchedHospitalId)을 찾거나
@@ -81,7 +90,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '2.2.0';
+  var APP_VERSION = '2.2.1';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -212,13 +221,15 @@
   var DB_KEY = 'hms.db.v1';
   var SET_KEY = 'hms.settings.v1';
   var API_KEY = 'hms.gemini.key';
-  var DEFAULT_MODEL = 'gemini-2.5-flash';
+  /* v2.2.1: gemini-2.5-flash가 혼잡·지연으로 타임아웃에 자주 걸려, 가볍고 빠른 flash-lite를 기본 모델로 씁니다. */
+  var DEFAULT_MODEL = 'gemini-2.5-flash-lite';
+  /* v2.2.1 빠른 모델 우선순위 — 앞에 있을수록 먼저 시도합니다(타임아웃 시 이 순서로 자동 우회). */
+  var FAST_MODELS = ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash', 'gemini-2.0-flash-lite'];
+  var OLD_DEFAULT_MODEL = 'gemini-2.5-flash';   // 예전 기본값 — 남아 있으면 한 번만 더 빠른 기본 모델로 옮깁니다.
+  var MODEL_MOVED_KEY = 'hms.model.v221';
   /* Gemini API(v1beta) 기본 후보 모델명. 키마다 실제로 열려 있는 모델이 달라서 이 목록은 '기본 후보'이고,
      '사용 가능한 모델 불러오기'나 모델 404 자동 폴백에서 models.list로 확인한 목록(settings.models)을 합쳐 씁니다. */
-  var BASE_MODELS = [
-    'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite',
-    'gemini-2.0-flash', 'gemini-2.0-flash-lite'
-  ];
+  var BASE_MODELS = FAST_MODELS.concat(['gemini-2.5-pro']);
   var dynamicModels = [];   // models.list로 확인된 실제 모델 (settings.models에 저장)
   var modelNotice = '';     // 설정 화면 모델 안내 문구
 
@@ -260,6 +271,18 @@
     dynamicModels = Array.isArray(settings.models) ? settings.models.slice(0, 80) : [];
     apiKey = localStorage.getItem(API_KEY) || '';
     pinRecord = readPinRecord();
+    /* v2.2.1: 예전 기본 모델(gemini-2.5-flash)이 설정에 남아 있으면 더 빠른 기본 모델로 한 번만 옮깁니다.
+       설정 화면 목록에는 그대로 남아 있어 언제든 다시 고를 수 있습니다. */
+    try {
+      if (!localStorage.getItem(MODEL_MOVED_KEY)) {
+        localStorage.setItem(MODEL_MOVED_KEY, '1');
+        if (settings.model === OLD_DEFAULT_MODEL) {
+          settings.model = DEFAULT_MODEL;
+          persistSettings();
+          modelNotice = '응답이 빠른 <b>' + DEFAULT_MODEL + '</b>로 기본 모델을 바꿔 두었어요. 예전 모델(' + OLD_DEFAULT_MODEL + ')도 아래 목록에서 고를 수 있습니다.';
+        }
+      }
+    } catch (e) { /* 저장이 막혀 있으면 이번 실행만 기본 후보로 동작합니다 */ }
   }
   function persist() {
     try { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
@@ -291,7 +314,7 @@
     return REVIEW_COUNTS.indexOf(n) >= 0 ? n : REVIEW_COUNT_DEFAULT;
   }
   /* 문항이 많을수록 응답이 길어지므로 AI 타임아웃을 문항 수에 맞춰 둡니다. */
-  function reviewCountTimeout(n) { return Number(n) >= 15 ? 40000 : AI_TIMEOUT_MS; }
+  function reviewCountTimeout(n) { return Number(n) >= 15 ? 20000 : AI_TIMEOUT_MS; }
   /* 고른 문제 수를 저장하고 화면의 칩 표시만 바꿉니다(다시 그리지 않아 스크롤·뒤로가기가 그대로). */
   function applyReviewCount(n) {
     if (REVIEW_COUNTS.indexOf(n) < 0) return;
@@ -1885,7 +1908,7 @@
     var masked = apiKey ? dispMasked(apiKey) : '';
     h += '<div class="sec-head" style="margin-top:4px"><h3>AI 연결 (Gemini)</h3></div>';
     h += '<div class="set-group">' +
-      '<div class="set-row"><div class="tx"><b>모델</b><span>메모를 정리하고 문제를 만들 때 쓰는 모델 · 키마다 쓸 수 있는 모델이 달라요</span></div></div>' +
+      '<div class="set-row"><div class="tx"><b>모델</b><span>기본은 가장 빠른 <b>' + DEFAULT_MODEL + '</b> · 응답이 늦으면 빠른 모델로 자동 우회합니다 · 키마다 쓸 수 있는 모델이 달라요</span></div></div>' +
       '<div class="pad" style="padding-top:0"><select class="select" data-bind="model" aria-label="Gemini 모델">' +
         modelOptionsHtml() +
       '</select>' +
@@ -2254,7 +2277,8 @@
     return !/embedding|imagen|veo|tts|audio|live|image|video|computer-use|robotics|learnlm/.test(name);
   }
 
-  /* flash 최신 안정 → 다른 gemini 텍스트 모델 순으로 정렬합니다. */
+  /* v2.2.1: 빠른 모델(flash-lite → 2.0-flash → 2.5-flash → 2.0-flash-lite)을 앞세우고,
+     목록에 없는 새 모델은 버전·flash 여부로 점수를 매길 뒤에 붙입니다. */
   function rankModels(list) {
     var seen = {};
     return (list || []).filter(function (m) {
@@ -2262,12 +2286,14 @@
       seen[m] = true;
       return true;
     }).map(function (m) {
+      var fast = FAST_MODELS.indexOf(m);
+      if (fast >= 0) return { m: m, s: 1000 - fast };
       var s = 0;
       if (/flash/.test(m)) s += 100;
-      if (/flash.*lite/.test(m)) s -= 15;
-      if (/pro/.test(m)) s += 60;
+      if (/lite/.test(m)) s += 20;
+      if (/pro/.test(m)) s -= 40;
       var v = /gemini-(\d+)\.(\d+)/.exec(m);
-      if (v) s += (Number(v[1]) * 10 + Number(v[2])) * 8;
+      if (v) s += (Number(v[1]) * 10 + Number(v[2])) * 6;
       if (/preview|exp|experimental/.test(m)) s -= 30;
       return { m: m, s: s };
     }).sort(function (a, b) {
@@ -2288,7 +2314,8 @@
     dynamicModels.forEach(function (m) { confirmed[m] = true; });
     return mergedModels().map(function (m) {
       var tags = [];
-      if (m === DEFAULT_MODEL) tags.push('권장');
+      if (m === DEFAULT_MODEL) tags.push('권장 · 가장 빠름');
+      else if (FAST_MODELS.indexOf(m) >= 0) tags.push('빠른 응답');
       if (confirmed[m]) tags.push('키에서 확인됨');
       var tag = tags.length ? ' (' + tags.join(' · ') + ')' : '';
       return '<option value="' + esc(m) + '"' + (settings.model === m ? ' selected' : '') + '>' + esc(m) + tag + '</option>';
@@ -2297,8 +2324,8 @@
 
   function modelNoteHtml() {
     var msg = modelNotice || (dynamicModels.length
-      ? '이 키에서 확인된 모델 ' + dynamicModels.length + '개를 목록에 표시합니다.'
-      : '키에 실제로 열려 있는 모델은 키마다 달라요. <b>사용 가능한 모델 불러오기</b>를 누르면 이 키에서 동작하는 모델만 목록에 담깁니다.');
+      ? '이 키에서 확인된 모델 ' + dynamicModels.length + '개를 목록에 표시합니다. 응답이 늦으면 빠른 모델로 자동 우회합니다.'
+      : '기본 모델은 가장 빠른 <b>' + DEFAULT_MODEL + '</b>이고, 응답이 늦으면 빠른 모델로 자동 우회합니다. 키에 실제로 열려 있는 모델은 키마다 달라요. <b>사용 가능한 모델 불러오기</b>를 누르면 이 키에서 동작하는 모델만 목록에 담깁니다.');
     return '<p class="help">' + msg + '</p>';
   }
 
@@ -2381,8 +2408,9 @@
   }
   function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
 
-  /* v2.0.0 AI 호출 타임아웃 — 느린 응답에 5분씩 멈춰 있지 않도록 AbortController로 끊습니다. */
-  var AI_TIMEOUT_MS = 22000;
+  /* v2.2.1 AI 호출 타임아웃 — 한 모델을 오래 기다리지 않고 12초에서 끊고, 곧바로 다음 빠른 모델로 우회합니다.
+     15·20문항 복습처럼 응답이 긴 호출만 reviewCountTimeout이 20초를 돌려줍니다. */
+  var AI_TIMEOUT_MS = 12000;
   function withAiTimeout(url, init, ms) {
     var limit = ms || AI_TIMEOUT_MS;
     if (typeof AbortController === 'undefined') return netFetch(url, init);
@@ -2727,7 +2755,7 @@
     }
 
     var original = settings.model || DEFAULT_MODEL;
-    var MAX_ATTEMPTS = 3;          // v2.0.0: 503 우회를 짧게 — 같은 모델 1회 재시도 + 다른 모델 1회
+    var MAX_ATTEMPTS = 3;          // v2.2.1: 요청당 최대 3회 시도(타임아웃·혼잡 모두 이 안에서 다음 빠른 모델로 우회)
     var tried = {};
     var attempts = 0;
     var sameRetryDone = false;
@@ -2736,6 +2764,7 @@
     var model404 = false;          // 404로 모델을 바꾼 적이 있는지
     var congestion = false;        // 503·429 등 혼잡이 있었는지
     var congestionStatus = 0;
+    var slow = false;              // v2.2.1: 타임아웃(지연)으로 모델을 바꾼 적이 있는지
     var lastErr = null;
     var model = original;
     var repeatModel = null;        // 혼잡 시 같은 모델을 한 번 더 시도할 때 쓰는 표시
@@ -2770,6 +2799,9 @@
           /* v1.5.2: 키에 없는 모델을 동작하는 모델로 바꾸고 설정에도 저장합니다. */
           var changed = setWorkingModel(model, false);
           if (changed) setTimeout(function () { toast('지원되는 모델(' + model + ')로 자동 연결했어요'); }, 2700);
+        } else if (model !== original && slow) {
+          /* v2.2.1: 타임아웃으로 빠른 모델에 우회해 성공 — 이번 요청만 우회하고 설정 모델은 그대로 둡니다. */
+          setTimeout(function () { toast('응답이 지연되어 빠른 모델(' + model + ')로 연결했어요'); }, 2700);
         } else if (model !== original && congestion) {
           /* v1.6.0: 혼잡 우회는 이번 요청만 — 설정 모델은 덮어쓰지 않고 안내만 합니다. */
           setTimeout(function () { toast('서버가 혼잡해 다른 모델(' + model + ')로 연결했어요'); }, 2700);
@@ -2779,8 +2811,12 @@
 
       lastErr = r.error;
 
-      /* 타임아웃 — 같은 모델을 다시 기다리지 않고 바로 안내합니다. */
-      if (r.timeout) throw r.error;
+      /* v2.2.1 타임아웃(AbortError)도 일시 지연으로 보고, 같은 모델을 다시 기다리지 않고 곧바로 다음 빠른 모델로 우회합니다. */
+      if (r.timeout) {
+        slow = true;
+        model = nextCandidate();
+        continue;
+      }
 
       /* thinkingConfig를 모르는 모델이면 빼고 같은 모델로 한 번 더 */
       if (r.status === 400 && !noThinking && /thinking/i.test(String(r.body || ''))) {
@@ -2822,6 +2858,9 @@
       throw r.error;
     }
 
+    if (slow) {
+      throw new Error('AI 응답이 ' + Math.round(aiMs / 1000) + '초 안에 오지 않아 빠른 모델로 세 번 다시 시도했지만 모두 지연됐어요. 잠시 후 다시 시도해 주세요.');
+    }
     if (congestion && lastErr && lastErr.transient) {
       throw new Error(congestionStatus === 429
         ? '지금 구글 AI 서버에 요청이 몰려 처리하지 못했어요(요청 한도). 잠시 후 다시 시도해 주세요.'

@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
-"""병원경영스터디 라이브 검증 v2.2.0 — Playwright(Chromium) 390×844 모바일 뷰포트.
+"""병원경영스터디 라이브 검증 v2.2.1 — Playwright(Chromium) 390×844 모바일 뷰포트.
 
 사용법:
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v2.2.0 — 병원 막 메모 AI 매칭 · 신규 병원 자동 추가 · 히스토리 구조화)
-- 병원 탭 상단 [+ 히스토리 추가](앱바 + · 본문 버튼): 병원을 미리 정하지 않은 화면 진입
-- AI로 정리해 보기 1회 호출: 등록된 병원 목록 포함 · matchedHospitalId/isNewHospital/제목/핵심 포인트 스키마 · thinkingBudget 0
-- 기존 병원 매칭 → 확인 화면에 병원명 · 병원 검색으로 다른 병원 선택 · 새 병원 토글 · 제목/요약/핵심 포인트 수정
-- [병원 히스토리에 저장]: 추가 AI 호출 0으로 저장하고 그 병원 상세로 이동 · 뒤로가기로 목록 복귀
-- 신규 병원(matched 없음) → 병원 자동 생성 + 기록 저장
-- AI 없이 [바로 저장]: 기존 병원 선택 · 검색어로 신규 병원 생성 · "병원 미선택" 안내
-- v2.1.0 복습 문제 수 선택 + v2.0.0 지식 허브 + 보안 4종 · 병원 탭 히스토리(할 일 UI 없음) · 안드로이드 뒤로가기 · 백업 호환 · PWA 오프라인
+검증 범위 (v2.2.1 — AI 타임아웃 자동 우회 · 속도 개선)
+- 기본 모델 gemini-2.5-flash-lite · 단일 시도 타임아웃 12초(15·20문항 20초) · 모델 순위 flash-lite → 2.0-flash → 2.5-flash
+- 첫 모델 응답 지연(AbortError) → 다음 빠른 모델(gemini-2.0-flash)로 자동 우회 성공 · "응답이 지연되어 빠른 모델" 안내 토스트
+- 모든 모델 지연 → 최대 3회 시도 후 한국어 안내 · 입력 화면 유지
+- 예전 기본 모델(gemini-2.5-flash)이 저장돼 있으면 앱을 열 때 더 빠른 기본 모델로 한 번만 이동 · 이전 모델은 목록에 유지
+- 기존 v2.2.0 병원 막 메모 매칭 · v2.1.0 복습 문제 수 · v2.0.0 지식 허브 · 보안 4종 · 안드로이드 뒤로가기 · 백업 호환 · PWA 오프라인
 
 Gemini 호출은 실제 키 없이 응답을 모킹하고, 전송된 프롬프트/스키마/생성설정을 검사합니다.
 """
@@ -239,7 +237,9 @@ results = []
 captured = []          # {prompt, schema, config} — Gemini로 전송된 요청
 category_id = {'value': ''}
 review_note_ids = {'value': []}
-timeout_state = {'delay': 0.0, 'reject_thinking': False, 'congestion': 0, 'mode': 'normal'}
+timeout_state = {'delay': 0.0, 'reject_thinking': False, 'congestion': 0, 'mode': 'normal',
+                 'hang_models': [], 'hang_all': False}
+hung = []              # 응답을 일부러 보류해 앱 타임아웃을 만든 요청들
 review_seq = {'n': 0}
 raw_calls = []         # (model, body) for low-level checks
 
@@ -365,6 +365,10 @@ def handle_gemini(route):
         model = urllib.parse.unquote((re.search(r'/models/([^:?]+):generateContent', req.url) or [None, ''])[1])
         prompt, cfg = prompt_of(req.post_data)
         raw_calls.append({'model': model, 'config': cfg, 't': time.time()})
+        # v2.2.1 타임아웃 재현 — 지정한 모델(또는 전부)은 응답을 보류해 브라우저의 AbortError를 만듭니다.
+        if timeout_state['hang_all'] or model in timeout_state['hang_models']:
+            hung.append(route)
+            return
         if timeout_state['delay']:
             time.sleep(timeout_state['delay'])
         if timeout_state['congestion'] > 0:
@@ -475,7 +479,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 2.2.0', '2.2.0' in pg.inner_text('.screen'))
+        check('버전 표시 2.2.1', '2.2.1' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(300)
@@ -662,7 +666,7 @@ def main():
               doc_dl.suggested_filename)
         doc_text = open(doc_dl.path(), encoding='utf-8').read()
         check('.doc: Word HTML 형식', '<html' in doc_text and 'urn:schemas-microsoft-com:office:word' in doc_text)
-        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.0' in doc_text and '카테고리 2개' in doc_text)
+        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.1' in doc_text and '카테고리 2개' in doc_text)
         deck_titles = [d['title'] for d in db_of(pg)['decks']]
         check('.doc: 카테고리 제목(h2)', len(deck_titles) == 2 and all(('<h2>' + t + '</h2>') in doc_text for t in deck_titles), deck_titles)
         check('.doc: 노트 제목(h3)', '수정된 지식 노트' in doc_text)
@@ -778,29 +782,35 @@ def main():
         all_quiz = sum(len(d['quizzes']) for d in db_of(pg)['decks'])
         check('20문제: 저장된 문제 20개', all_quiz >= 20, all_quiz)
 
-        # 15·20문항은 타임아웃을 40초로 늘려 짧은 타임아웃에서도 완주
+        # 15·20문항은 타임아웃을 20초로 늘려 짧은 AI 타임아웃에서도 완주 (v2.2.1)
         pg.evaluate('() => window.HMS.setAiTimeout(700)')
-        timeout_state['delay'] = 1.8
+        timeout_state['hang_all'] = True   # 모든 모델 지연 → 3회 시도 후 중단
+        raw_calls.clear()
         go_home(pg)
         pg.click('.hero .count-chip[data-n="5"]')
         pg.wait_for_timeout(200)
         pg.click('[data-act="start-review-all"]')
-        pg.wait_for_function("() => { const s = window.HMS.getState(); return (s.gen && s.gen.stage === 'error'); }", timeout=12000)
+        pg.wait_for_function("() => { const s = window.HMS.getState(); return (s.gen && s.gen.stage === 'error'); }", timeout=20000)
         st = state(pg)
         check('5문제: 짧은 타임아웃이면 중단', st and st['gen'] and st['gen']['stage'] == 'error', st and st['gen'])
+        check('5문제: 지연 시 3개 모델 시도', len(raw_calls) == 3, [r['model'] for r in raw_calls])
+        check('5문제: 지연 안내 문구', '초 안에 오지 않아' in (st or {}).get('gen', {}).get('error', ''),
+              (st or {}).get('gen', {}).get('error', ''))
         pg.click('.appbar [data-act="gen-cancel"]')
         pg.wait_for_timeout(400)
+        timeout_state['hang_all'] = False
+        timeout_state['delay'] = 1.8
         go_home(pg)
         pg.click('.hero .count-chip[data-n="20"]')
         pg.wait_for_timeout(200)
         pg.click('[data-act="start-review-all"]')
-        pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=15000)
+        pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=30000)
         st = state(pg)
-        check('20문제: 40초 타임아웃으로 완주', st and st['session'] and st['session']['total'] == 20, st and st['session'])
+        check('20문제: 20초 타임아웃으로 완주', st and st['session'] and st['session']['total'] == 20, st and st['session'])
         pg.click('.appbar [data-act="exit-session"]')
         pg.wait_for_timeout(300)
         timeout_state['delay'] = 0
-        pg.evaluate('() => window.HMS.setAiTimeout(22000)')
+        pg.evaluate('() => window.HMS.setAiTimeout(12000)')
         pg.wait_for_timeout(2200)
 
         # 새로고침 후에도 선택값 유지
@@ -854,21 +864,76 @@ def main():
         check('thinkingConfig 거절 후 정상 확인 화면', (state(pg) or {}).get('addStage') == 'confirm')
         timeout_state['reject_thinking'] = False
 
-        # ---------- 8. 22초 타임아웃 ----------
+        # ---------- 8. v2.2.1 기본 모델·타임아웃·빠른 모델 순위 ----------
+        st = state(pg)
+        check('기본 모델 2.5-flash-lite', (st or {}).get('model') == 'gemini-2.5-flash-lite', (st or {}).get('model'))
+        check('기본 타임아웃 12초', (st or {}).get('aiTimeout') == 12000, (st or {}).get('aiTimeout'))
+        check('모델 순위: flash-lite → 2.0-flash', ((st or {}).get('modelOptions') or [])[:2] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash'],
+              ((st or {}).get('modelOptions') or [])[:4])
+        check('모델 순위: 다음은 2.5-flash', ((st or {}).get('modelOptions') or [])[:3] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'],
+              ((st or {}).get('modelOptions') or [])[:4])
+        open_settings(pg)
+        opts = pg.eval_on_selector_all('select[data-bind="model"] option', 'els => els.map(e => e.textContent)')
+        check('설정: 기본 모델에 권장·가장 빠름 표시', bool(opts) and opts[0].startswith('gemini-2.5-flash-lite') and '권장' in opts[0] and '가장 빠름' in opts[0], opts[:3])
+        check('설정: 다음 모델에 빠른 응답 표시', len(opts) > 1 and opts[1].startswith('gemini-2.0-flash') and '빠른 응답' in opts[1], opts[:3])
+        check('설정: 선택된 모델', pg.eval_on_selector('select[data-bind="model"]', 'e => e.value') == 'gemini-2.5-flash-lite',
+              pg.eval_on_selector('select[data-bind="model"]', 'e => e.value'))
+        check('설정: 자동 우회 안내', '자동 우회' in pg.inner_text('#modelNote'), pg.inner_text('#modelNote')[:60])
+        go_home(pg)
+
+        # ---------- 8a. 첫 모델 타임아웃 → 다음 빠른 모델(gemini-2.0-flash) 자동 우회 ----------
         pg.evaluate('() => window.HMS.setAiTimeout(600)')
-        timeout_state['delay'] = 2.0
+        timeout_state['hang_models'] = ['gemini-2.5-flash-lite']   # 첫 모델만 응답을 보류
+        raw_calls.clear()
+        hung.clear()
         go_home(pg)
         open_add(pg)
         pg.fill('#addText', MEMO_1)
         pg.wait_for_timeout(120)
         pg.click('[data-act="extract"]')
-        pg.wait_for_function("() => { const s = window.HMS.getState(); return s.addStage === 'form' && /초 안에 오지 않아/.test(s.lastToast || ''); }", timeout=12000)
+        pg.wait_for_selector('.confirm-head', timeout=20000)
         st = state(pg)
-        check('타임아웃: 한국어 안내', '초 안에 오지 않아' in (st or {}).get('lastToast', ''), (st or {}).get('lastToast'))
-        check('타임아웃: 입력 화면 유지', (st or {}).get('addStage') == 'form')
-        timeout_state['delay'] = 0
-        pg.evaluate('() => window.HMS.setAiTimeout(22000)')
-        pg.wait_for_timeout(2200)   # 밀린 모킹 응답 정리
+        check('타임아웃 우회: 확인 화면 도달', (st or {}).get('addStage') == 'confirm', (st or {}).get('addStage'))
+        check('타임아웃 우회: 두 모델 시도', len(raw_calls) == 2, [r['model'] for r in raw_calls])
+        check('타임아웃 우회: 첫 모델은 flash-lite', bool(raw_calls) and raw_calls[0]['model'] == 'gemini-2.5-flash-lite', [r['model'] for r in raw_calls])
+        check('타임아웃 우회: 다음 빠른 모델 2.0-flash로 성공', len(raw_calls) > 1 and raw_calls[1]['model'] == 'gemini-2.0-flash', [r['model'] for r in raw_calls])
+        check('타임아웃 우회: 설정 모델은 그대로', pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model") == 'gemini-2.5-flash-lite',
+              pg.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1') || '{}').model"))
+        pg.wait_for_function("() => /지연되어 빠른 모델/.test(window.HMS.getState().lastToast || '')", timeout=8000)
+        check('타임아웃 우회: 지연 안내 토스트', '지연되어 빠른 모델(gemini-2.0-flash)' in pg.evaluate('window.HMS.getState().lastToast'),
+              pg.evaluate('window.HMS.getState().lastToast'))
+        timeout_state['hang_models'] = []
+        go_home(pg)
+        pg.wait_for_timeout(1800)
+
+        # ---------- 8b. 모든 모델 지연 → 3회 시도 후 안내 · 입력 화면 유지 ----------
+        timeout_state['hang_all'] = True
+        raw_calls.clear()
+        open_add(pg)
+        pg.fill('#addText', MEMO_1)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_function("() => { const s = window.HMS.getState(); return s.addStage === 'form' && /초 안에 오지 않아/.test(s.lastToast || ''); }", timeout=20000)
+        st = state(pg)
+        check('모두 지연: 한국어 안내', '초 안에 오지 않아' in (st or {}).get('lastToast', ''), (st or {}).get('lastToast'))
+        check('모두 지연: 입력 화면 유지', (st or {}).get('addStage') == 'form')
+        check('모두 지연: 최대 3회 시도', len(raw_calls) == 3, [r['model'] for r in raw_calls])
+        check('모두 지연: 매번 다른 빠른 모델', len({r['model'] for r in raw_calls}) == len(raw_calls), [r['model'] for r in raw_calls])
+        timeout_state['hang_all'] = False
+        pg.evaluate('() => window.HMS.setAiTimeout(12000)')
+        go_home(pg)
+        pg.wait_for_timeout(1200)
+
+        # ---------- 8c. 예전 기본 모델(gemini-2.5-flash)은 앱을 열 때 더 빠른 모델로 한 번만 이동 ----------
+        pg.evaluate("() => { const s = JSON.parse(localStorage.getItem('hms.settings.v1') || '{}'); s.model = 'gemini-2.5-flash'; "
+                    "localStorage.setItem('hms.settings.v1', JSON.stringify(s)); localStorage.removeItem('hms.model.v221'); }")
+        pg.reload(wait_until='networkidle')
+        pg.wait_for_timeout(500)
+        st = state(pg)
+        check('이전 기본 모델 자동 이동', (st or {}).get('model') == 'gemini-2.5-flash-lite', (st or {}).get('model'))
+        check('이전 모델 이동 안내', '바꿔 두었어요' in (st or {}).get('modelNotice', '') and 'gemini-2.5-flash-lite' in (st or {}).get('modelNotice', ''),
+              (st or {}).get('modelNotice'))
+        check('이전 모델도 목록에 유지', 'gemini-2.5-flash' in ((st or {}).get('modelOptions') or []), ((st or {}).get('modelOptions') or [])[:4])
 
         # ---------- 9. 503 혼잡 짧은 재시도·모델 우회 ----------
         timeout_state['congestion'] = 2
@@ -1461,7 +1526,7 @@ def run_pwa_section(browser):
     sw = pg.evaluate("async () => { const r = await navigator.serviceWorker.ready; return !!r.active; }")
     check('서비스 워커 활성', sw is True, sw)
     cache_names = pg.evaluate("async () => await caches.keys()")
-    check('서비스 워커 캐시 버전 hms-v2.2.0', any(c == 'hms-v2.2.0' for c in cache_names), cache_names)
+    check('서비스 워커 캐시 버전 hms-v2.2.1', any(c == 'hms-v2.2.1' for c in cache_names), cache_names)
     ctx.set_offline(True)
     pg.reload(wait_until='domcontentloaded')
     pg.wait_for_timeout(900)
@@ -1478,7 +1543,7 @@ def run_pwa_section(browser):
     dl.value.save_as(path)
     payload = json.load(open(path, encoding='utf-8'))
     check('평문 백업 data.decks', isinstance(payload.get('data', {}).get('decks'), list))
-    check('평문 백업 appVersion 2.2.0', payload.get('appVersion') == '2.2.0', payload.get('appVersion'))
+    check('평문 백업 appVersion 2.2.1', payload.get('appVersion') == '2.2.1', payload.get('appVersion'))
     check('PWA 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 
