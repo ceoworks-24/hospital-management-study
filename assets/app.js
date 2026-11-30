@@ -1,6 +1,12 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v1.5.1 (병원 탭 정리)
+   - 병원 히스토리는 '기록·축적·조회'에 집중합니다. 할 일(To-Do) 관리 UI를 걷어냈습니다.
+     병원 목록의 미완료/완료 개수와 배지, 상세의 '할 일 모아보기', 기록 추가 폼·수정 모달·AI 확인 화면의 '다음 할 일' 입력을 모두 제거.
+   - 기록은 날짜·구분·내용(+저장 방식)으로만 쌓이고, 상세 지표는 '기록'·'최근 기록' 2칸입니다.
+   - 구버전 데이터에 todos 필드가 남아 있어도 오류 없이 읽고, 지우지 않고 그대로 보존합니다(화면에는 표시하지 않음).
+
    v1.5.0 (보안 4종)
    - 앱 PIN 잠금: 4~6자리 PIN을 SHA-256 해시로만 저장하고, PIN이 있으면 앱을 열 때 잠금 화면이 먼저 뜹니다(본문은 렌더 전이라 DOM에도 없음).
      설정에서 설정·변경·해제, 앱바 자물쇠 버튼으로 즉시 잠금.
@@ -13,8 +19,7 @@
 
    v1.4.0
    - 병원별 히스토리: 하단 '병원' 탭에서 클라이언트 병원을 등록하고, 병원마다 방문·미팅·이슈·점검·과제 기록을 타임라인으로 축적
-   - 기록은 '바로 저장'(API 키 없이 한 번에)과 'AI로 정리 후 저장'(날짜·구분·핵심 요약·할 일을 정리해 확인 화면에서 수정한 뒤 저장) 두 가지
-   - 병원별 다음 할 일 체크리스트를 타임라인과 상단 '할 일 모아보기'에서 바로 체크, 미완료 개수 배지
+   - 기록은 '바로 저장'(API 키 없이 한 번에)과 'AI로 정리 후 저장'(날짜·구분·핵심 요약을 정리해 확인 화면에서 수정한 뒤 저장) 두 가지
    - 병원 데이터도 localStorage에만 저장되고 설정의 JSON 백업/복원에 포함 (구버전 백업 파일과 호환)
 
    v1.3.0
@@ -26,7 +31,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.0';
+  var APP_VERSION = '1.5.1';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -530,11 +535,8 @@
         if (!en.id) { en.id = uid('hist'); changed = true; }
         if (!/^\d{4}-\d{2}-\d{2}$/.test(String(en.date || ''))) { en.date = today(); changed = true; }
         if (HOSP_TAG_KEYS.indexOf(en.tag) < 0) { en.tag = '기타'; changed = true; }
-        if (!Array.isArray(en.todos)) { en.todos = []; changed = true; }
-        en.todos = en.todos.map(function (t) {
-          if (!t.id) { t.id = uid('todo'); changed = true; }
-          return { id: t.id, text: String(t.text || '').trim().slice(0, 200), done: !!t.done, doneAt: t.done ? (t.doneAt || null) : null };
-        }).filter(function (t) { return t.text; });
+        // v1.5.1: 할 일 UI는 없어졌지만, 구버전 기록에 남은 todos는 지우지 않고 그대로 보존합니다.
+        if (en.todos !== undefined && !Array.isArray(en.todos)) { en.todos = []; changed = true; }
         if (!en.source) en.source = 'direct';
         histNext.push(en);
       });
@@ -724,7 +726,7 @@
      화면 상태
      ============================================================ */
   function blankHist() {
-    return { date: today(), tag: '미팅', body: '', todos: [] };
+    return { date: today(), tag: '미팅', body: '' };
   }
   function blankAdd() {
     return {
@@ -740,8 +742,6 @@
     deckId: null,
     hosId: null,
     hosSearch: '',
-    todosOpen: true,
-    doneOpen: false,
     histTag: 'all',
     histSearch: '',
     hist: blankHist(),
@@ -2419,7 +2419,7 @@
     return {
       app: 'hospital-management-study', version: SCHEMA_VERSION, appVersion: APP_VERSION, exportedAt: nowIso(),
       settings: { model: settings.model },
-      counts: { decks: db.decks.length, hospitals: db.hospitals.length, histories: histTotal(), todos: hospOpenTodos() },
+      counts: { decks: db.decks.length, hospitals: db.hospitals.length, histories: histTotal() },
       data: db
     };
   }
@@ -2866,12 +2866,9 @@
       case 'hosp-save': saveHospForm(el.getAttribute('data-id')); break;
       case 'hosp-cancel': modalEl.innerHTML = ''; break;
       case 'hosp-delete': deleteHospital(el.getAttribute('data-hosp')); break;
-      case 'hosp-done-toggle': ui.doneOpen = !ui.doneOpen; renderKeepScroll(); break;
       case 'hist-tag': ui.hist.tag = el.getAttribute('data-tag'); renderKeepScroll(); break;
       case 'hist-ai-tag': if (ui.histAi) ui.histAi.tag = el.getAttribute('data-tag'); renderKeepScroll(); break;
       case 'hist-filter': ui.histTag = el.getAttribute('data-tag'); renderKeepScroll(); break;
-      case 'hist-todo-add': addHistTodo(); break;
-      case 'hist-todo-del': ui.hist.todos.splice(Number(el.getAttribute('data-idx')), 1); renderKeepScroll(); break;
       case 'hist-save': saveHistDraft(); break;
       case 'hist-ai': runHistAI(); break;
       case 'hist-ai-cancel': ui.histAi = null; renderKeepScroll(); break;
@@ -2881,7 +2878,6 @@
       case 'hist-edit-save': saveHistEdit(); break;
       case 'hist-edit-cancel': ui.histEdit = null; modalEl.innerHTML = ''; renderKeepScroll(); break;
       case 'hist-edit-del': deleteHistEntry(); break;
-      case 'todo-toggle': toggleTodo(el.getAttribute('data-hosp'), el.getAttribute('data-hist'), el.getAttribute('data-todo')); break;
 
       case 'dialog-cancel': case 'dialog-ok': break;
       default: break;
@@ -2986,10 +2982,6 @@
     }
     if (ev.key === 'Escape' && modalEl.innerHTML) {
       modalEl.innerHTML = '';
-    }
-    if (ev.key === 'Enter' && ev.target && ev.target.id === 'histTodo') {
-      ev.preventDefault();
-      addHistTodo();
     }
     if (ev.key === ' ' && ui.view === 'study' && ui.session && !ui.session.done) {
       var cur = currentItem();
@@ -3146,50 +3138,22 @@
     return n;
   }
   function hospStats(hp) {
-    var count = 0, open = 0, done = 0, last = '';
+    var count = 0, last = '';
     histEntries(hp).forEach(function (en) {
       count += 1;
       if (!last || en.date > last) last = en.date;
-      (en.todos || []).forEach(function (t) { if (t.done) done += 1; else open += 1; });
     });
-    return { count: count, open: open, done: done, last: last };
-  }
-  function hospOpenTodos(hpId) {
-    var n = 0;
-    (db.hospitals || []).forEach(function (hp) {
-      if (hpId && hp.id !== hpId) return;
-      (hp.history || []).forEach(function (en) { (en.todos || []).forEach(function (t) { if (!t.done) n += 1; }); });
-    });
-    return n;
-  }
-  function hospDoneTodos(hpId) {
-    var n = 0;
-    (db.hospitals || []).forEach(function (hp) {
-      if (hpId && hp.id !== hpId) return;
-      (hp.history || []).forEach(function (en) { (en.todos || []).forEach(function (t) { if (t.done) n += 1; }); });
-    });
-    return n;
-  }
-  function hospTodos(hp, done) {
-    var out = [];
-    histEntries(hp).forEach(function (en) {
-      (en.todos || []).forEach(function (t) {
-        if (!!t.done === !!done) out.push({ hp: hp, entry: en, todo: t });
-      });
-    });
-    return out;
+    return { count: count, last: last };
   }
   function hospSearchText(hp) {
     var parts = [hp.name, hp.dept, hp.contact, hp.memo].concat(hp.tags || []);
     (hp.history || []).forEach(function (en) {
       parts.push(en.tag, en.body);
-      (en.todos || []).forEach(function (t) { parts.push(t.text); });
     });
     return parts.filter(Boolean).join(' ').toLowerCase();
   }
   function histSearchText(en) {
     var parts = [en.date, en.tag, en.body];
-    (en.todos || []).forEach(function (t) { parts.push(t.text); });
     return parts.filter(Boolean).join(' ').toLowerCase();
   }
   function getVal(id) {
@@ -3214,7 +3178,6 @@
     ui.histAi = null;
     ui.histTag = 'all';
     ui.histSearch = '';
-    ui.doneOpen = false;
     ui.view = 'hospital';
     render();
     screenEl.scrollTop = 0;
@@ -3230,7 +3193,7 @@
     var h = appbar({
       eyebrow: '클라이언트 병원',
       title: '병원 히스토리',
-      sub: db.hospitals.length + '곳 · 기록 ' + histTotal() + '건 · 미완료 할 일 ' + hospOpenTodos() + '개',
+      sub: db.hospitals.length + '곳 · 기록 ' + histTotal() + '건',
       actions: '<button class="iconbtn accent" data-act="hosp-new" aria-label="병원 추가">' + icon('plus', 20) + '</button>'
     });
 
@@ -3241,26 +3204,23 @@
 
     if (!db.hospitals.length) {
       h += '<div class="empty" style="margin-top:14px"><div class="ic">' + icon('hospital', 20) + '</div><b>아직 등록한 병원이 없어요</b>' +
-        '<span>담당하는 병원을 한 곳씩 등록하면, 방문·미팅·이슈·점검 기록과 다음 할 일이 병원별로 쌓입니다.</span></div>' +
+        '<span>담당하는 병원을 한 곳씩 등록하면, 방문·미팅·이슈·점검 기록이 병원별로 쌓입니다.</span></div>' +
         '<p class="help" style="margin-top:12px">기록은 이 기기 브라우저에만 저장되고, 설정의 JSON 백업에 함께 담깁니다.</p>';
       return h;
     }
 
-    h += '<div class="sec-head" style="margin-top:18px"><h3>병원 ' + list.length + '곳</h3>' +
-      (hospOpenTodos() ? '<span class="muted">미완료 할 일 ' + hospOpenTodos() + '개</span>' : '<span class="muted">할 일 없음</span>') + '</div>';
+    h += '<div class="sec-head" style="margin-top:18px"><h3>병원 ' + list.length + '곳</h3></div>';
     list.forEach(function (hp) {
       var st = hospStats(hp);
       var summary = hp.contact ? '담당 ' + dispText(hp.contact) : '';
       if (hp.memo) summary += (summary ? ' · ' : '') + dispText(hp.memo);
       h += '<button class="hcard" data-act="open-hosp" data-hosp="' + hp.id + '" data-search="' + esc(hospSearchText(hp)) + '">' +
-        '<span class="hc-top"><span class="hc-nm">' + esc(dispOrg(hp.name)) + '</span>' +
-          (st.open ? '<span class="hc-badge">할 일 ' + st.open + '</span>' : '') + '</span>' +
+        '<span class="hc-top"><span class="hc-nm">' + esc(dispOrg(hp.name)) + '</span></span>' +
         (hp.dept ? '<span class="hc-dept">' + esc(hp.dept) + '</span>' : '') +
         (summary ? '<span class="hc-sub">' + esc(summary) + '</span>' : '') +
         ((hp.tags || []).length ? '<span class="hc-tags">' + esc(hp.tags.map(function (t) { return '#' + t; }).join(' ')) + '</span>' : '') +
         '<span class="hc-meta"><span>최근 기록 <b>' + (st.last ? dateLabel(st.last) + ' (' + esc(st.last) + ')' : '없음') + '</b></span>' +
-          '<span>기록 <b>' + st.count + '</b>건</span>' +
-          (st.done ? '<span>완료 <b>' + st.done + '</b></span>' : '') + '</span>' +
+          '<span>기록 <b>' + st.count + '</b>건</span></span>' +
       '</button>';
     });
     h += '<p class="muted" id="hospEmpty" style="margin-top:12px" hidden>조건에 맞는 병원이 없어요. 검색어를 지우거나 다른 말로 찾아보세요.</p>';
@@ -3308,16 +3268,15 @@
       title: dispOrg(hp.name),
       back: true,
       backAct: 'hosp-back',
-      sub: '기록 ' + st.count + '건 · 미완료 할 일 ' + st.open + '개' + (st.last ? ' · 최근 ' + dateLabel(st.last) : ''),
+      sub: '기록 ' + st.count + '건' + (st.last ? ' · 최근 ' + dateLabel(st.last) : ''),
       actions: '<button class="iconbtn plain" data-act="hosp-edit" data-hosp="' + hp.id + '" aria-label="병원 정보 수정">' + icon('pencil', 18) + '</button>'
     });
 
     h += '<div class="detail-hero">' +
       '<div class="row1"><div class="nm">' + esc(dispOrg(hp.name)) + '</div>' +
         (hp.dept ? '<span class="tag ai">' + esc(hp.dept) + '</span>' : '<span class="tag">병원</span>') + '</div>' +
-      '<div class="metrics">' +
+      '<div class="metrics" style="grid-template-columns:repeat(2,1fr)">' +
         '<div><div class="v">' + st.count + '</div><div class="l">기록</div></div>' +
-        '<div><div class="v" style="color:' + (st.open ? 'var(--red)' : 'var(--green)') + '">' + st.open + '</div><div class="l">미완료 할 일</div></div>' +
         '<div><div class="v" style="font-size:13px">' + (st.last ? dateLabel(st.last) : '—') + '</div><div class="l">최근 기록</div></div>' +
       '</div>' +
       (hp.contact ? '<p class="help" style="margin:10px 0 0"><b>담당</b> ' + esc(dispText(hp.contact)) + '</p>' : '') +
@@ -3326,19 +3285,6 @@
       '<div class="btn-row"><button class="btn ghost sm" style="flex:1" data-act="hosp-edit" data-hosp="' + hp.id + '">' + icon('pencil', 15) + '정보 수정</button>' +
         '<button class="btn danger sm" style="flex:1" data-act="hosp-delete" data-hosp="' + hp.id + '">' + icon('trash', 15) + '병원 삭제</button></div>' +
     '</div>';
-
-    /* 할 일 모아보기 */
-    var openList = hospTodos(hp, false), doneList = hospTodos(hp, true);
-    h += '<div class="sec-head"><h3>할 일 모아보기</h3><span class="muted">미완료 ' + openList.length + '개</span></div>' +
-      '<div class="todobox" id="todoBox">' +
-      (openList.length ? openList.map(function (x) { return todoLine(x, false); }).join('')
-        : '<p class="muted" style="margin:0">미완료 할 일이 없어요. 기록에 다음 할 일을 남기면 여기서 바로 체크할 수 있어요.</p>') +
-      '</div>';
-    if (doneList.length) {
-      h += '<button class="btn ghost sm" style="width:100%;margin-top:8px" data-act="hosp-done-toggle">' +
-        (ui.doneOpen ? '완료한 할 일 숨기기' : '완료한 할 일 ' + doneList.length + '개 보기') + '</button>';
-      if (ui.doneOpen) h += '<div class="todobox done" style="margin-top:8px">' + doneList.map(function (x) { return todoLine(x, true); }).join('') + '</div>';
-    }
 
     /* 히스토리 추가 */
     h += '<div class="sec-head"><h3>히스토리 추가</h3><span class="muted">' +
@@ -3367,13 +3313,6 @@
     return h;
   }
 
-  function todoLine(x, done) {
-    return '<div class="todo-line' + (done ? ' done' : '') + '">' +
-      '<button class="chk" role="checkbox" aria-checked="' + (done ? 'true' : 'false') + '" data-act="todo-toggle" data-hosp="' + x.hp.id + '" data-hist="' + x.entry.id + '" data-todo="' + x.todo.id + '" aria-label="' + (done ? '할 일 완료 취소' : '할 일 완료 처리') + '">' + (done ? icon('check', 12, 3.2) : '') + '</button>' +
-      '<span class="tx">' + esc(dispText(x.todo.text)) + '</span>' +
-      '<span class="tdate">' + esc(dateLabel(x.entry.date)) + '</span></div>';
-  }
-
   function renderHistForm() {
     var d = ui.hist;
     var h = '<div class="hform">' +
@@ -3384,19 +3323,14 @@
           return '<button class="chip' + (d.tag === t ? ' on' : '') + '" data-act="hist-tag" data-tag="' + t + '">' + t + '</button>';
         }).join('') + '</div></div>' +
       '<div class="field"><label for="histBody">내용</label>' +
-        '<textarea class="textarea" id="histBody" style="min-height:92px" placeholder="방문·미팅 내용, 주요 이슈, 특이사항을 편하게 적으세요. AI 정리를 쓰면 짧게 적어도 됩니다.">' + esc(d.body) + '</textarea></div>' +
-      '<div class="field"><label for="histTodo">다음 할 일 <span style="color:var(--slate-400);font-weight:600">(선택)</span></label>' +
-        '<div class="todo-add"><input class="input" id="histTodo" autocomplete="off" placeholder="예: 삭감 상위 항목 원인 분석"><button data-act="hist-todo-add" aria-label="할 일 추가">추가</button></div>' +
-        (d.todos.length ? '<div class="chips">' + d.todos.map(function (t, i) {
-          return '<span class="chip on">' + esc(t.text) + '<button class="x" data-act="hist-todo-del" data-idx="' + i + '" aria-label="할 일 삭제">×</button></span>';
-        }).join('') + '</div>' : '') + '</div>';
+        '<textarea class="textarea" id="histBody" style="min-height:92px" placeholder="방문·미팅 내용, 주요 이슈, 특이사항을 편하게 적으세요. AI 정리를 쓰면 짧게 적어도 됩니다.">' + esc(d.body) + '</textarea></div>';
     if (ui.histAi && ui.histAi.stage === 'error') {
       h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(ui.histAi.error) + '</div></div>';
     }
     h += '<div class="btn-row" style="margin-top:12px">' +
       '<button class="btn ghost sm" style="flex:1.1" data-act="hist-ai">' + icon('sparkles', 15) + 'AI로 정리 후 저장</button>' +
       '<button class="btn primary sm" style="flex:1" data-act="hist-save">' + icon('check', 15) + '바로 저장</button></div>' +
-      '<p class="help" style="margin-top:9px">바로 저장은 지금 적은 그대로 쌓아요. AI 정리는 날짜·구분·핵심 요약·할 일로 정돈한 <b>확인 화면</b>을 먼저 보여 줍니다.' +
+      '<p class="help" style="margin-top:9px">바로 저장은 지금 적은 그대로 쌓아요. AI 정리는 날짜·구분·핵심 요약으로 정돈한 <b>확인 화면</b>을 먼저 보여 줍니다.' +
       (apiKey ? '' : ' AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요.') +
       (offlineMode() ? ' 지금은 외부 전송 차단 모드라 AI 정리가 막혀 있어요.' : '') + '</p>' +
       '</div>';
@@ -3404,7 +3338,7 @@
   }
 
   function renderHistAiLoading() {
-    var steps = ['메모 읽는 중', '날짜·구분 정리 중', '핵심 요약·할 일 뽑는 중'];
+    var steps = ['메모 읽는 중', '날짜·구분 정리 중', '핵심 요약 뽑는 중'];
     var h = '<div class="steps">';
     steps.forEach(function (s, i) {
       var cls = i < ui.histAi.step ? 'done' : (i === ui.histAi.step ? 'run' : '');
@@ -3425,8 +3359,6 @@
           return '<button class="chip' + (a.tag === t ? ' on' : '') + '" data-act="hist-ai-tag" data-tag="' + t + '">' + t + '</button>';
         }).join('') + '</div></div>' +
       '<div class="field"><label for="histAiBody">핵심 요약</label><textarea class="textarea" id="histAiBody" style="min-height:112px">' + esc(a.body) + '</textarea></div>' +
-      '<div class="field"><label for="histAiTodos">다음 할 일 <span style="color:var(--slate-400);font-weight:600">(한 줄에 하나)</span></label>' +
-        '<textarea class="textarea" id="histAiTodos" style="min-height:76px" placeholder="할 일이 없으면 비워 두세요.">' + esc(a.todos.map(function (t) { return t.text; }).join('\n')) + '</textarea></div>' +
       '<div class="btn-row" style="margin-top:4px"><button class="btn ghost sm" style="flex:1" data-act="hist-ai-cancel">취소</button>' +
         '<button class="btn primary sm" style="flex:1.2" data-act="hist-ai-save">' + icon('check', 15) + '이 내용으로 저장</button></div>' +
       '<details class="orig" style="margin-top:12px"><summary>내가 적은 원문 보기</summary><pre>' + esc(a.raw || '') + '</pre></details>' +
@@ -3435,18 +3367,13 @@
   }
 
   function histCard(hp, en) {
-    var open = (en.todos || []).filter(function (t) { return !t.done; }).length;
     var h = '<article class="hitem fade-in" data-tag="' + esc(en.tag) + '" data-search="' + esc(histSearchText(en)) + '">' +
       '<div class="hi-top"><span class="htag ' + (HOSP_TAG_CLASS[en.tag] || 'etc') + '">' + esc(en.tag) + '</span>' +
         '<span class="hi-date">' + esc(en.date) + ' · ' + esc(dateLabel(en.date)) + '</span>' +
         '<button class="ed-link" data-act="hist-edit" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 수정">수정</button>' +
         '<button class="ed-link del" data-act="hist-del" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 삭제">' + icon('trash', 12) + '</button></div>' +
-      '<p class="hi-body">' + esc(dispText(en.body)) + '</p>';
-    if ((en.todos || []).length) {
-      h += '<div class="hi-todos">' + en.todos.map(function (t) { return todoLine({ hp: hp, entry: en, todo: t }, !!t.done); }).join('') + '</div>';
-    }
-    h += '<div class="hi-foot">' + (en.source === 'ai' ? icon('sparkles', 11) + ' AI 정리' : icon('check', 11) + ' 바로 저장') +
-      ((en.todos || []).length ? (open ? ' · 미완료 ' + open + '개' : ' · 할 일 모두 완료') : '') + '</div></article>';
+      '<p class="hi-body">' + esc(dispText(en.body)) + '</p>' +
+      '<div class="hi-foot">' + (en.source === 'ai' ? icon('sparkles', 11) + ' AI 정리' : icon('check', 11) + ' 바로 저장') + '</div></article>';
     return h;
   }
 
@@ -3498,10 +3425,9 @@
   function deleteHospital(id) {
     var hp = hospitalById(id);
     if (!hp) return;
-    var todos = hospOpenTodos(hp.id);
     confirmDialog({
       title: '이 병원을 삭제할까요?',
-      message: '「' + esc(hp.name) + '」의 기록 ' + hp.history.length + '건과 할 일 ' + todos + '개가 함께 지워집니다. 되돌릴 수 없어요.',
+      message: '「' + esc(hp.name) + '」의 기록 ' + hp.history.length + '건이 함께 지워집니다. 되돌릴 수 없어요.',
       ok: '삭제', danger: true,
       onOk: function () {
         db.hospitals = db.hospitals.filter(function (x) { return x.id !== hp.id; });
@@ -3521,9 +3447,6 @@
       date: /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || '')) ? data.date : today(),
       tag: HOSP_TAG_KEYS.indexOf(data.tag) >= 0 ? data.tag : '기타',
       body: String(data.body || '').trim().slice(0, 4000),
-      todos: (data.todos || []).map(function (t) {
-        return { id: uid('todo'), text: String(t || '').trim().slice(0, 200), done: false, doneAt: null };
-      }).filter(function (t) { return t.text; }),
       source: data.source === 'ai' ? 'ai' : 'direct',
       createdAt: nowIso(), updatedAt: nowIso()
     };
@@ -3542,20 +3465,12 @@
     var body = String((bodyEl ? bodyEl.value : ui.hist.body) || '').trim();
     if (!body) { toast('내용을 입력해 주세요.', true); return; }
     var tag = ui.hist.tag;
-    var todos = ui.hist.todos.map(function (t) { return t.text; });
-    addHistEntry(hp, { date: date, tag: tag, body: body, todos: todos });
+    addHistEntry(hp, { date: date, tag: tag, body: body });
     ui.hist = blankHist();
     ui.hist.tag = tag;
     ui.histAi = null;
     renderKeepScroll();
-    toast(todos.length ? '기록과 할 일 ' + todos.length + '개를 저장했어요.' : '기록을 저장했어요 · ' + tag);
-  }
-
-  function addHistTodo() {
-    var v = getVal('histTodo').trim();
-    if (!v) { toast('추가할 할 일을 입력해 주세요.', true); return; }
-    ui.hist.todos.push({ id: uid('todo'), text: v.slice(0, 200), done: false });
-    renderKeepScroll();
+    toast('기록을 저장했어요 · ' + tag);
   }
 
   /* ---------- 히스토리 수정 모달 ---------- */
@@ -3574,8 +3489,6 @@
         '<div class="field"><label for="histEdTag">구분</label><select class="select" id="histEdTag">' +
           HOSP_TAG_KEYS.map(function (t) { return '<option value="' + t + '"' + (en.tag === t ? ' selected' : '') + '>' + t + '</option>'; }).join('') + '</select></div>' +
         '<div class="field"><label for="histEdBody">내용</label><textarea class="textarea" id="histEdBody" style="min-height:112px">' + esc(en.body) + '</textarea></div>' +
-        '<div class="field"><label for="histEdTodos">다음 할 일 <span style="color:var(--slate-400);font-weight:600">(한 줄에 하나)</span></label>' +
-          '<textarea class="textarea" id="histEdTodos" style="min-height:76px" placeholder="할 일이 없으면 비워 두세요.">' + esc((en.todos || []).map(function (t) { return t.text; }).join('\n')) + '</textarea></div>' +
         '<div class="btn-row" style="margin-top:4px"><button class="btn danger" style="flex:.8" data-act="hist-edit-del">' + icon('trash', 15) + '삭제</button>' +
           '<button class="btn ghost" style="flex:.9" data-act="hist-edit-cancel">취소</button>' +
           '<button class="btn primary" style="flex:1.3" data-act="hist-edit-save">저장</button></div>' +
@@ -3593,16 +3506,9 @@
     if (!body) { toast('내용을 입력해 주세요.', true); return; }
     var date = getVal('histEdDate');
     var tag = getVal('histEdTag');
-    var old = {};
-    (en.todos || []).forEach(function (t) { old[t.text] = t.done; });
-    var lines = String(getVal('histEdTodos')).split('\n').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, 20);
     en.date = /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : en.date;
     en.tag = HOSP_TAG_KEYS.indexOf(tag) >= 0 ? tag : en.tag;
     en.body = body.slice(0, 4000);
-    en.todos = lines.map(function (text) {
-      var done = !!old[text];
-      return { id: uid('todo'), text: text.slice(0, 200), done: done, doneAt: done ? nowIso() : null };
-    });
     en.updatedAt = nowIso();
     hp.updatedAt = nowIso();
     persist();
@@ -3619,7 +3525,7 @@
     if (!hp) return;
     confirmDialog({
       title: '이 기록을 삭제할까요?',
-      message: '기록에 연결된 할 일 체크 상태도 함께 사라집니다. 되돌릴 수 없어요.',
+      message: '되돌릴 수 없어요.',
       ok: '삭제', danger: true,
       onOk: function () {
         hp.history = hp.history.filter(function (x) { return x.id !== ed.id; });
@@ -3640,7 +3546,7 @@
     if (!en) return;
     confirmDialog({
       title: '이 기록을 삭제할까요?',
-      message: dateLabel(en.date) + ' · ' + esc(en.tag) + ' 기록과 연결된 할 일이 함께 지워집니다. 되돌릴 수 없어요.',
+      message: dateLabel(en.date) + ' · ' + esc(en.tag) + ' 기록이 지워집니다. 되돌릴 수 없어요.',
       ok: '삭제', danger: true,
       onOk: function () {
         hp.history = hp.history.filter(function (x) { return x.id !== histId; });
@@ -3651,30 +3557,15 @@
     });
   }
 
-  function toggleTodo(hospId, histId, todoId) {
-    var hp = hospitalById(hospId);
-    if (!hp) return;
-    var en = (hp.history || []).filter(function (x) { return x.id === histId; })[0];
-    if (!en) return;
-    var t = (en.todos || []).filter(function (x) { return x.id === todoId; })[0];
-    if (!t) return;
-    t.done = !t.done;
-    t.doneAt = t.done ? nowIso() : null;
-    persist();
-    renderKeepScroll();
-    toast(t.done ? '할 일을 완료했어요.' : '할 일을 미완료로 되돌렸어요.');
-  }
-
   /* ---------- AI로 정리 ---------- */
   var HIST_SCHEMA = {
     type: 'OBJECT',
     properties: {
       date: { type: 'STRING' },
       tag: { type: 'STRING', enum: HOSP_TAG_KEYS },
-      summary: { type: 'STRING' },
-      todos: { type: 'ARRAY', items: { type: 'STRING' } }
+      summary: { type: 'STRING' }
     },
-    required: ['date', 'tag', 'summary', 'todos']
+    required: ['date', 'tag', 'summary']
   };
 
   function buildHistPrompt(hp, note) {
@@ -3689,7 +3580,6 @@
       '2. date: 메모에 날짜가 분명히 적혀 있으면 YYYY-MM-DD 형식으로. 없으면 오늘 날짜(' + today() + ')를 그대로 쓰세요.',
       '3. tag: 다음 중 정확히 하나만 — ' + HOSP_TAG_KEYS.join(', ') + '. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 해야 할 일·요청 과제는 "과제", 나머지는 "기타".',
       '4. summary: 메모의 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문의 표현과 수치를 그대로 살려 쓰세요.',
-      '5. todos: 메모에 있는 다음 할 일만 문자열 배열로 뽑으세요. 없으면 빈 배열. 추측해서 만들지 말고 최대 5개.',
       '',
       '[병원]',
       '이름: ' + hp.name + (hp.dept ? ' / ' + hp.dept : '') + (hp.contact ? ' / 담당 ' + hp.contact : ''),
@@ -3713,8 +3603,7 @@
     if (HOSP_TAG_KEYS.indexOf(tag) < 0) tag = '기타';
     var summary = String(raw.summary || '').trim().slice(0, 1200);
     if (!summary) summary = String(note || '').trim().slice(0, 1200);
-    var todos = (Array.isArray(raw.todos) ? raw.todos : []).map(function (t) { return String(t || '').trim().slice(0, 200); }).filter(Boolean).slice(0, 6);
-    return { date: date, tag: tag, summary: summary, todos: todos };
+    return { date: date, tag: tag, summary: summary };
   }
 
   async function structureHistory(hp, note) {
@@ -3735,8 +3624,7 @@
     ui.hist.body = body;
     ui.histAi = {
       stage: 'loading', step: 0, error: '', raw: body,
-      date: baseDate, tag: ui.hist.tag, body: body,
-      todos: ui.hist.todos.map(function (t) { return { text: t.text, done: false }; })
+      date: baseDate, tag: ui.hist.tag, body: body
     };
     renderKeepScroll();
     var timers = [];
@@ -3751,7 +3639,6 @@
       ui.histAi.date = res.date;
       ui.histAi.tag = res.tag;
       ui.histAi.body = res.summary;
-      ui.histAi.todos = res.todos.map(function (t) { return { text: t, done: false }; });
       renderKeepScroll();
       toast('AI가 정리한 내용을 확인해 주세요.');
     }).catch(function (err) {
@@ -3770,14 +3657,12 @@
     if (!hp || !a || a.stage !== 'confirm') return;
     var dateEl = document.getElementById('histAiDate');
     var bodyEl = document.getElementById('histAiBody');
-    var todoEl = document.getElementById('histAiTodos');
     if (dateEl && dateEl.value) a.date = dateEl.value;
     if (bodyEl) a.body = bodyEl.value;
-    if (todoEl) a.todos = String(todoEl.value).split('\n').map(function (s) { return { text: s.trim(), done: false }; }).filter(function (t) { return t.text; });
     var body = String(a.body || '').trim();
     if (!body) { toast('핵심 요약을 확인해 주세요.', true); return; }
     var tag = a.tag;
-    addHistEntry(hp, { date: a.date, tag: tag, body: body, todos: a.todos.map(function (t) { return t.text; }), source: 'ai' });
+    addHistEntry(hp, { date: a.date, tag: tag, body: body, source: 'ai' });
     ui.histAi = null;
     ui.hist = blankHist();
     ui.hist.tag = tag;
@@ -3862,13 +3747,10 @@
         memos: memos, quizzes: quizzes, variants: variants,
         hospitals: db.hospitals.length,
         histories: histTotal(),
-        hospTodos: hospOpenTodos(),
-        hospDone: hospDoneTodos(),
-        hospital: hp ? { id: hp.id, name: hp.name, dept: hp.dept, histories: hp.history.length, open: hospOpenTodos(hp.id) } : null,
+        hospital: hp ? { id: hp.id, name: hp.name, dept: hp.dept, histories: hp.history.length } : null,
         histStage: ui.histAi ? ui.histAi.stage : 'form',
         histTag: ui.hist ? ui.hist.tag : '',
         histBody: ui.hist ? ui.hist.body : '',
-        histDraftTodos: ui.hist ? ui.hist.todos.length : 0,
         histVisible: document.querySelectorAll ? document.querySelectorAll('.hitem:not([hidden])').length : 0,
         addStage: ui.add.stage, targetSel: ui.add.targetSel,
         hasInterp: !!ui.add.interp, interpText: ui.add.interpText || '',

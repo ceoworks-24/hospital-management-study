@@ -5,7 +5,7 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v1.5.0)
+검증 범위 (v1.5.1)
 - 앱 이름/매니페스트/서비스 워커 캐시 버전
 - 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
 - 보안 4종: PIN 잠금(해시 저장·새로고침 잠금·오답 거부·즉시 잠금·변경/해제), 암호화 백업(PBKDF2+AES-GCM·비번 오류 거부·평문 호환),
@@ -18,6 +18,7 @@
 - 다유형 변형 출제(OX·4지선다·빈칸·시나리오) 세션 및 내 메모 근거 표시
 - v1 샘플 데이터 마이그레이션(샘플 제거, 사용자 자료 보존)
 - 통계·백업·PWA 오프라인
+- 병원 히스토리(v1.5.1): 할 일 UI가 사라졌는지(목록 배지·모아보기·입력칸·체크박스) 확인, 구버전 todos 데이터 호환
 
 Gemini 호출은 실제 키 없이 응답을 모킹하고, 전송된 프롬프트/스키마를 검사합니다.
 """
@@ -201,7 +202,6 @@ HIST_AI = {
         '11월 27일 방문에서 병상 가동률이 82%, 재활치료 삭감률이 2.6%로 지난달 2.1%보다 올랐음을 확인했습니다. '
         '원무팀이 삭감 사유 코드표를 정리해 두었고, 다음 주까지 원인표 작성과 퇴원 지연 환자 사전 점검을 하기로 했습니다.'
     ),
-    'todos': ['삭감 사유 코드별 원인표 작성', '퇴원 지연 환자 사전 점검'],
 }
 
 results = []
@@ -378,7 +378,8 @@ def run_security_section(browser):
     body = p3.inner_text('.hi-body')
     check('마스킹: 타임라인 본문 패턴', '010-****-5678' in body and 'k**@hosp.co.kr' in body and '123-**-****0' in body, body)
     check('마스킹: 본문 속 병원명·담당자명', '김*수' in body and '김민수' not in body and SEC_HOSP not in body)
-    check('마스킹: 할 일 텍스트', '김*수 원장에게 010-****-5678로 회신' in p3.inner_text('.todo-line .tx'), p3.inner_text('.todo-line .tx'))
+    check('마스킹: 구버전 할 일은 표시하지 않음', p3.locator('.todo-line, .hi-todos').count() == 0 and '010-****-5678로 회신' not in p3.inner_text('.detail-hero'))
+    check('호환: 구버전 todos는 지우지 않음', 'todo-sec' in p3.evaluate("localStorage.getItem('hms.db.v1')"))
     check('마스킹: 상세 기본정보', '김*수 원장 · 010-****-5678' in p3.inner_text('.detail-hero'))
     check('마스킹: 병원 메모의 주민번호 패턴', '900101-******7' in p3.inner_text('.detail-hero') and '900101-1234567' not in p3.inner_text('.detail-hero'),
           p3.inner_text('.detail-hero').replace('\n', ' | '))
@@ -743,7 +744,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 1.5.0', '1.5.0' in pg.inner_text('.screen'))
+        check('버전 표시 1.5.1', '1.5.1' in pg.inner_text('.screen'))
         check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
@@ -1131,19 +1132,14 @@ def main():
         check('저장 방식 두 가지', pg.locator('[data-act="hist-save"]').count() == 1 and pg.locator('[data-act="hist-ai"]').count() == 1)
         check('구분 태그 5종', [t.inner_text() for t in pg.locator('[data-act="hist-tag"]').all()] == ['미팅', '이슈', '점검', '과제', '기타'])
         check('상세에서는 탭바 숨김', pg.locator('.tabbar.hidden').count() == 1)
+        check('상세 지표 2칸(기록·최근 기록)', [d.inner_text() for d in pg.locator('.detail-hero .metrics .l').all()] == ['기록', '최근 기록'], pg.inner_text('.detail-hero .metrics').replace('\n', ' | '))
+        check('할 일 모아보기 섹션 없음', '할 일 모아보기' not in pg.inner_text('.screen') and pg.locator('#todoBox').count() == 0)
+        check('히스토리 폼에 할 일 입력 없음', pg.locator('#histTodo').count() == 0 and pg.locator('[data-act="hist-todo-add"]').count() == 0)
 
-        # 바로 저장 + 할 일 2개
+        # 바로 저장 (날짜·구분·내용)
         pg.fill('#histBody', '11월 27일 방문. 병상 가동률 82%, 재활치료 삭감률 2.6%. 원무팀이 삭감 사유 코드표를 정리해 둠.')
         pg.click('[data-act="hist-tag"][data-tag="점검"]')
         pg.wait_for_timeout(200)
-        pg.fill('#histTodo', '삭감 사유 코드별 원인표 정리')
-        pg.click('[data-act="hist-todo-add"]')
-        pg.wait_for_timeout(200)
-        pg.fill('#histTodo', '퇴원 지연 환자 사전 점검')
-        pg.keyboard.press('Enter')
-        pg.wait_for_timeout(250)
-        check('할 일 2개 추가(버튼·엔터)', state(pg)['histDraftTodos'] == 2, state(pg)['histDraftTodos'])
-        check('할 일 칩 삭제 버튼', pg.locator('[data-act="hist-todo-del"]').count() == 2)
         pg.click('[data-act="hist-save"]')
         pg.wait_for_timeout(450)
         st = state(pg)
@@ -1152,41 +1148,26 @@ def main():
         check('타임라인 카드 표시', pg.locator('.hitem').count() == 1)
         check('카드: 구분 배지', '점검' in pg.inner_text('.hi-top'))
         check('카드: 본문', '병상 가동률 82%' in pg.inner_text('.hitem'))
-        check('카드: 할 일 체크박스 2개', pg.locator('.hitem .chk').count() == 2, pg.locator('.hitem .chk').count())
+        check('카드: 할 일 체크박스·목록 없음', pg.locator('.hitem .chk').count() == 0 and pg.locator('.hi-todos').count() == 0)
         check('카드: 저장 방식 표시', '바로 저장' in pg.inner_text('.hitem'))
         check('카드: 수정·삭제 버튼', pg.locator('.hitem [data-act="hist-edit"]').count() == 1 and pg.locator('.hitem [data-act="hist-del"]').count() == 1)
-        check('미완료 할 일 2개 집계', st['hospTodos'] == 2, st)
 
-        # 할 일 모아보기에서 체크
-        pg.locator('#todoBox .chk').first.click()
-        pg.wait_for_timeout(350)
-        st = state(pg)
-        check('할 일 체크 토글', st['hospTodos'] == 1 and st['hospDone'] == 1, st)
-        check('체크 상태 유지(카드)', pg.locator('.hitem .chk[aria-checked="true"]').count() == 1)
-        check('완료 보기 버튼', '완료한 할 일 1개 보기' in pg.inner_text('.screen'))
-        pg.click('[data-act="hosp-done-toggle"]')
-        pg.wait_for_timeout(250)
-        check('완료 목록 펼침', pg.locator('.todobox.done').count() == 1)
-        pg.click('[data-act="hosp-done-toggle"]')
-        pg.wait_for_timeout(200)
-
-        # 기록 수정 (날짜·구분·본문·할 일)
+        # 기록 수정 (날짜·구분·본문)
         pg.click('.hitem [data-act="hist-edit"]')
         pg.wait_for_timeout(300)
         check('기록 수정 모달', pg.locator('#histEdBody').count() == 1)
         check('수정 모달 날짜·구분 채움', pg.eval_on_selector('#histEdDate', 'el => el.value') == '2026-11-30' and pg.eval_on_selector('#histEdTag', 'el => el.value') == '점검')
+        check('수정 모달 할 일 입력 없음', pg.locator('#histEdTodos').count() == 0)
         pg.fill('#histEdDate', '2026-11-28')
         pg.select_option('#histEdTag', '과제')
         pg.fill('#histEdBody', '11월 27일 방문 수정본. 병상 가동률 82%, 삭감률 2.6%.')
-        pg.fill('#histEdTodos', '삭감 사유 코드별 원인표 정리\n퇴원 지연 환자 사전 점검\n삭감 사유 코드표 공유')
         pg.click('[data-act="hist-edit-save"]')
         pg.wait_for_timeout(450)
         st = state(pg)
         check('기록 수정 반영', '수정본' in pg.inner_text('.hitem'))
         check('수정: 날짜 반영', '2026-11-28' in pg.inner_text('.hitem'))
         check('수정: 구분 반영', '과제' in pg.inner_text('.hi-top'))
-        check('수정: 할 일 3개', pg.locator('.hitem .chk').count() == 3, pg.locator('.hitem .chk').count())
-        check('수정: 완료 상태 유지', st['hospDone'] == 1 and st['hospTodos'] == 2, st)
+        check('수정 후에도 기록 1건', st['histories'] == 1, st['histories'])
 
         # 타임라인 필터·검색
         pg.click('[data-act="hist-filter"][data-tag="이슈"]')
@@ -1217,7 +1198,7 @@ def main():
         check('AI 정리: 날짜 제안', pg.eval_on_selector('#histAiDate', 'el => el.value') == '2026-11-25', pg.eval_on_selector('#histAiDate', 'el => el.value'))
         check('AI 정리: 구분 제안', pg.locator('[data-act="hist-ai-tag"].on').first.inner_text() == '점검')
         check('AI 정리: 핵심 요약', '82%' in pg.eval_on_selector('#histAiBody', 'el => el.value'))
-        check('AI 정리: 할 일 2개', len(pg.eval_on_selector('#histAiTodos', 'el => el.value').split('\n')) == 2)
+        check('AI 정리: 할 일 입력 없음', pg.locator('#histAiTodos').count() == 0 and '할 일' not in pg.inner_text('.hform'))
         check('AI 정리: 확인 전 미저장', st['histories'] == 1, st['histories'])
         check('AI 정리: 원문 대조', pg.locator('details.orig').count() == 1 and '11월 27일 방문' in pg.eval_on_selector('details.orig pre', 'el => el.textContent'))
         check('AI 정리: 수정 가능', pg.eval_on_selector('#histAiBody', 'el => !el.disabled && !el.readOnly'))
@@ -1230,9 +1211,9 @@ def main():
         check('히스토리 프롬프트: 최근 기록 참고', '[최근 기록' in hprompt and '수정본' in hprompt)
         check('히스토리 프롬프트: 지어내기 금지', '지어내지' in hprompt and '메모에 없는' in hprompt)
         check('히스토리 프롬프트: 5개 구분 지정', all(t in hprompt for t in ['미팅', '이슈', '점검', '과제', '기타']))
-        check('히스토리 스키마: 4필드', set(hprops.keys()) == {'date', 'tag', 'summary', 'todos'}, list(hprops.keys()))
+        check('히스토리 스키마: 3필드', set(hprops.keys()) == {'date', 'tag', 'summary'}, list(hprops.keys()))
         check('히스토리 스키마: tag enum 5종', hprops.get('tag', {}).get('enum') == ['미팅', '이슈', '점검', '과제', '기타'], hprops.get('tag'))
-        check('히스토리 스키마: 필수 필드', set(hschema.get('required') or []) == {'date', 'tag', 'summary', 'todos'}, hschema.get('required'))
+        check('히스토리 스키마: 필수 필드', set(hschema.get('required') or []) == {'date', 'tag', 'summary'}, hschema.get('required'))
         check('히스토리 호출 temperature', captured[-1]['temperature'] == 0.3, captured[-1]['temperature'])
 
         # 확인 화면에서 사용자가 수정
@@ -1246,14 +1227,14 @@ def main():
         check('AI 카드 표시', 'AI 정리' in pg.inner_text('.screen'))
         check('AI 제안 날짜로 저장', '2026-11-25' in pg.inner_text('.screen'))
         check('사용자가 바꾼 구분 저장', pg.locator('.hitem', has_text='AI 정리').first.inner_text().find('미팅') >= 0)
-        check('AI 할 일 2개 저장', st['hospTodos'] + st['hospDone'] == 5, st)
 
-        # 목록으로: 배지·기록 수
+        # 목록으로: 기록 수·할 일 UI 없음
         pg.click('[data-act="hosp-back"]')
         pg.wait_for_timeout(350)
         check('목록 복귀', pg.inner_text('h1') == '병원 히스토리')
+        check('목록 요약은 곳·기록 수만', '2곳 · 기록 2건' in pg.inner_text('.screen') and '할 일' not in pg.inner_text('.appbar'), pg.inner_text('.appbar').replace('\n', ' | '))
         card = pg.locator('.hcard', has_text=HOSP1).first.inner_text()
-        check('카드: 미완료 할 일 배지', '할 일 4' in card, card)
+        check('카드: 할 일 배지·완료 없음', '할 일' not in card and '완료' not in card, card.replace('\n', ' | '))
         check('카드: 기록 2건', '기록 2건' in card, card)
         check('카드: 최근 기록 날짜', '11월 28일' in card, card)
         pg.wait_for_timeout(2700)  # 토스트가 사라진 화면을 남깁니다
@@ -1280,7 +1261,8 @@ def main():
         exp2 = json.load(open(export2, encoding='utf-8'))
         check('백업: 병원 데이터 포함', len(exp2['data'].get('hospitals', [])) == 2, len(exp2['data'].get('hospitals', [])))
         check('백업: 히스토리 포함', sum(len(h['history']) for h in exp2['data']['hospitals']) == 2)
-        check('백업: 할 일 포함', sum(1 for h in exp2['data']['hospitals'] for e in h['history'] for t in e['todos'] if not t['done']) == 4)
+        check('백업: 기록은 date/tag/body만', all(set(e.keys()) == {'id', 'date', 'tag', 'body', 'source', 'createdAt', 'updatedAt'}
+                                              for h in exp2['data']['hospitals'] for e in h['history']), [sorted(e.keys()) for h in exp2['data']['hospitals'] for e in h['history']])
         check('백업: 카운트 요약', exp2.get('counts', {}).get('hospitals') == 2 and exp2['counts'].get('histories') == 2, exp2.get('counts'))
         check('백업: API 키 미포함', TEST_KEY not in json.dumps(exp2) and 'gemini.key' not in json.dumps(exp2))
         with pg.expect_file_chooser() as fc2:
@@ -1376,8 +1358,8 @@ def main():
         check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
         check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
         sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
-        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.0' in sw_text)
-        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.0', pg.evaluate('window.HMS.version'))
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.1' in sw_text)
+        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.1', pg.evaluate('window.HMS.version'))
         check('샘플 스크립트 제거', 'samples.js' not in sw_text)
         try:
             urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
@@ -1396,7 +1378,7 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시 v1.5.0', any('hms-v1.5.0' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.5.1', any('hms-v1.5.1' in c for c in caches), caches)
 
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
