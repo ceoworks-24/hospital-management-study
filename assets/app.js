@@ -1,6 +1,18 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v1.6.0 (503 우회 · 뒤로가기 · 지식 탭)
+   - Gemini가 HTTP 503/429(일시 혼잡·과부하)를 돌려주면 같은 모델을 약 0.9초 뒤 한 번 더 시도하고,
+     그래도 막히면 순위가 다음인 모델(gemini-2.5-flash-lite·gemini-2.0-flash·gemini-2.5-pro 등)로 자동 우회합니다(요청당 최대 4회).
+     우회 성공 시 '서버가 혼잡해 다른 모델(xxx)로 연결했어요' 토스트만 띄우고 설정 모델은 바꾸지 않습니다.
+     모든 모델이 혼잡하면 '지금 구글 AI 서버가 일시적으로 혼잡해요. 잠시 후 다시 시도해 주세요.'로 안내합니다.
+   - 안드로이드 뒤로가기(History API·popstate) 지원: 화면 전환과 모달 열기가 히스토리에 쌓여,
+     뒤로가기 한 번에 모달 닫기 → 서브 화면에서 이전 화면 복귀 → 홈이 아닌 탭에서 홈 탭으로 이동 순으로 동작합니다.
+     홈 루트에서만 기본 뒤로가기(앱 종료)로 넘어갑니다. 앱 안의 뒤로(←) 버튼도 같은 히스토리를 씁니다.
+   - 하단 탭을 홈 / 지식 / 병원 / 통계 4개로 정리하고 '추가' 탭을 없앴습니다.
+     '자료함'은 '지식'으로 이름을 바꿨습니다(탭·헤더·빈 상태·홈 링크).
+   - 지식 탭 앱바의 + 아이콘과 본문 위 '+ 지식 추가' 버튼에서 1단계 AI 의도 확인 → 2단계 문제 생성 흐름으로 들어갑니다.
+
    v1.5.2 (Gemini 모델 자동 탐색·폴백)
    - 키에 없는 모델을 골라 두면 실제 호출이 404('선택한 모델을 찾을 수 없다')로 막히던 문제를 고쳤습니다.
    - callGemini가 404/모델 없음 응답을 받으면 v1beta/models 목록(supportedGenerationMethods에 generateContent가 있는 모델)을
@@ -38,7 +50,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.2';
+  var APP_VERSION = '1.6.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -137,6 +149,7 @@
   }
 
   function confirmDialog(opts) {
+    var pre = uiSnapshot();
     modalEl.innerHTML =
       '<div class="backdrop" data-act="dialog-cancel">' +
         '<div class="dialog" role="dialog" aria-modal="true" aria-label="' + esc(opts.title) + '">' +
@@ -149,7 +162,7 @@
         '</div>' +
       '</div>';
     var done = false;
-    function close() { modalEl.innerHTML = ''; }
+    function close() { closeModal(); }
     modalEl.querySelector('[data-act="dialog-ok"]').addEventListener('click', function () {
       if (done) return; done = true; close(); if (opts.onOk) opts.onOk();
     });
@@ -159,6 +172,7 @@
         if (done) return; done = true; close(); if (opts.onCancel) opts.onCancel();
       });
     });
+    pushNav(pre);
   }
 
   /* ============================================================
@@ -777,18 +791,157 @@
 
   var TABS = [
     { view: 'home', label: '홈', icon: 'home' },
-    { view: 'library', label: '자료함', icon: 'library' },
+    { view: 'library', label: '지식', icon: 'library' },
     { view: 'hospitals', label: '병원', icon: 'hospital' },
-    { view: 'add', label: '추가', icon: 'plus' },
     { view: 'stats', label: '통계', icon: 'chart' }
   ];
+  var TAB_VIEWS = TABS.map(function (t) { return t.view; });
+
+  /* ============================================================
+     v1.6.0 뒤로가기 — History API 연동
+     ------------------------------------------------------------
+     화면(탭·상세·설정·추가·학습)과 모달을 열 때마다 현재 화면 상태를 navStack에
+     넣고 history에 항목을 하나 쌓습니다. 뒤로가기(popstate)로 그 항목을 벗어나면
+     바로 앞 항목의 화면 상태를 그대로 되살립니다. 따라서
+       모달 열림 → 뒤로: 모달 닫기
+       하위 화면/모달 → 뒤로: 직전 화면(목록·탭)으로 복귀
+       홈이 아닌 탭 → 뒤로: 홈 탭
+       홈 루트 → 뒤로: 앱 종료(브라우저 기본 동작)
+     순으로 동작합니다.
+     ============================================================ */
+  var navStack = [];
+  var navIndex = 0;
+  var expectedPops = [];   // 모달을 닫으면서 스스로 돌려보낸 항목들(그 popstate는 건너뜁니다)
+
+  /* 화면 상태를 그대로 복원할 수 있는 최소한의 스냅샷 */
+  function uiSnapshot() {
+    return {
+      view: ui.view, deckId: ui.deckId, hosId: ui.hosId, seg: ui.seg, mask: ui.mask,
+      revealed: clone(ui.revealed || {}),
+      add: clone(ui.add), session: ui.session ? clone(ui.session) : null,
+      gen: ui.gen ? clone(ui.gen) : null, edit: ui.edit ? clone(ui.edit) : null,
+      histAi: ui.histAi ? clone(ui.histAi) : null, histEdit: ui.histEdit ? clone(ui.histEdit) : null,
+      hist: clone(ui.hist), hosSearch: ui.hosSearch, histTag: ui.histTag, histSearch: ui.histSearch,
+      modal: modalEl ? modalEl.innerHTML : ''
+    };
+  }
+
+  function applySnapshot(s) {
+    if (!s) return;
+    ui.view = s.view || 'home';
+    ui.deckId = s.deckId || null;
+    ui.hosId = s.hosId || null;
+    ui.seg = s.seg || 'notes';
+    ui.mask = s.mask !== false;
+    ui.revealed = s.revealed || {};
+    ui.add = s.add || blankAdd();
+    ui.session = s.session || null;
+    ui.gen = s.gen || null;
+    ui.edit = s.edit || null;
+    ui.histAi = s.histAi || null;
+    ui.histEdit = s.histEdit || null;
+    ui.hist = s.hist || blankHist();
+    ui.hosSearch = s.hosSearch || '';
+    ui.histTag = s.histTag || 'all';
+    ui.histSearch = s.histSearch || '';
+    if (modalEl) modalEl.innerHTML = s.modal || '';
+  }
+
+  function initNav() {
+    navStack = [uiSnapshot()];
+    navIndex = 0;
+    try { history.replaceState({ hmsIdx: 0 }, ''); } catch (e) {}
+  }
+
+  /* 지금 화면을 새 히스토리 항목으로 쌓습니다. (탭·상세·모달 열기 직후)
+     preSnap을 주면 직전 항목을 그 상태로 갱신해, 입력해 둔 내용이 뒤로가기에서 사라지지 않습니다. */
+  function pushNav(preSnap) {
+    var snap = uiSnapshot();
+    navStack = navStack.slice(0, navIndex + 1);
+    if (preSnap && navIndex >= 0 && navStack[navIndex]) navStack[navIndex] = preSnap;
+    navStack.push(snap);
+    navIndex = navStack.length - 1;
+    try { history.pushState({ hmsIdx: navIndex }, ''); } catch (e) {}
+  }
+
+  /* 쌓지 않고 지금 항목만 갱신합니다. (저장 후 화면 바꾸기·모달 닫기 등) */
+  function replaceNav() {
+    if (!navStack.length) { initNav(); return; }
+    navStack[navIndex] = uiSnapshot();
+    if (expectedPops.length) return;   // 곡 돌아갈 항목이라 브라우저 항목은 그대로 둡니다
+    try { history.replaceState({ hmsIdx: navIndex }, ''); } catch (e) {}
+  }
+
+  /* 홈 루트로 되돌리고 히스토리를 여기서 다시 시작합니다. */
+  function homeRoot() {
+    ui.session = null; ui.gen = null; ui.deckId = null; ui.hosId = null; ui.edit = null;
+    ui.histAi = null; ui.histEdit = null; ui.view = 'home';
+    if (modalEl) modalEl.innerHTML = '';
+    initNav();
+    render();
+    screenEl.scrollTop = 0;
+  }
+
+  /* 앱 안의 뒤로(←) 버튼과 안드로이드 뒤로가기가 같은 길을 걷게 합니다. */
+  function goBack() {
+    if (navIndex > 0) { history.back(); return; }
+    homeRoot();
+  }
+
+  function closeModal() {
+    if (modalEl) modalEl.innerHTML = '';
+    /* 바로 아래 항목이 같은 화면(겹친 모달 없음)이면, 모달 때문에 생긴 항목을 실제로 돌려보냅니다.
+       (버튼으로 닫은 뒤 뒤로가기가 한 번 놓치지 않고 바로 이전 화면으로 가게 하기 위해서입니다.) */
+    var cur = navStack[navIndex];
+    var prev = navIndex > 0 ? navStack[navIndex - 1] : null;
+    if (cur && cur.modal && prev && sameScreen(cur, prev)) {
+      navStack.length = navIndex;
+      navIndex -= 1;
+      expectedPops.push(navIndex);
+      try { history.back(); } catch (e) { expectedPops.pop(); }
+      /* 겹쳐 있던 모달이 있으면 그 모달을 되살립니다(예: 수정 모달 위 삭제 확인을 취소). */
+      ui.edit = prev.edit || null;
+      ui.histEdit = prev.histEdit || null;
+      if (modalEl && prev.modal) modalEl.innerHTML = prev.modal;
+      return;
+    }
+    replaceNav();
+  }
+
+  function sameScreen(a, b) {
+    return !!(a && b && a.view === b.view &&
+      (a.deckId || null) === (b.deckId || null) &&
+      (a.hosId || null) === (b.hosId || null));
+  }
+
+  window.addEventListener('popstate', function (e) {
+    if (locked) return;   // 잠금 화면에서는 뒤로가기로 화면을 열지 않습니다
+    var idx = e.state && typeof e.state.hmsIdx === 'number' ? e.state.hmsIdx : -1;
+    if (idx < 0) return;  // 앱 이전 페이지로 나가는 기본 동작은 그대로 둡니다
+    if (expectedPops.length) {
+      var exp = expectedPops[0];
+      expectedPops.shift();
+      if (idx === exp) return;   // 모달을 닫으면서 이미 처리한 이동
+      expectedPops.length = 0;   // 예상과 다르면 아래 복원 로직을 그대로 탑니다
+    }
+    if (idx >= navStack.length) idx = 0;
+    navIndex = idx;
+    applySnapshot(navStack[idx]);
+    render();
+    screenEl.scrollTop = 0;
+  });
 
   function navigate(view) {
+    if (ui.view === view) { screenEl.scrollTop = 0; return; }   // 같은 탭을 다시 눌러도 히스토리를 쌓지 않습니다
+    var pre = uiSnapshot();
     ui.session = null;
     ui.gen = null;
+    ui.edit = null;
+    if (modalEl) modalEl.innerHTML = '';
     ui.view = view;
     render();
     screenEl.scrollTop = 0;
+    pushNav(pre);
   }
 
   /* ============================================================
@@ -902,7 +1055,7 @@
 
     if (!db.decks.length) {
       h += '<div class="sec-head"><h3>시작하기</h3></div>' +
-        '<div class="empty"><div class="ic">' + icon('note', 20) + '</div><b>아직 내 자료가 없어요</b>' +
+        '<div class="empty"><div class="ic">' + icon('note', 20) + '</div><b>아직 내 지식이 없어요</b>' +
         '<span>업무 메모나 회의록을 그대로 붙여넣어 주세요. 그 안에 적힌 사실과 수치만으로 노트·카드·문제를 만듭니다. 기본 샘플은 넣지 않았어요.</span>' +
         '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">내 첫 업무 메모 추가하기</button></div>' +
         '<p class="muted" style="margin-top:12px">AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요. 키 없이도 직접 카드를 만들 수 있어요.</p>';
@@ -913,7 +1066,7 @@
       .filter(function (x) { return x.due > 0; })
       .sort(function (a, b) { return b.due - a.due; });
 
-    h += '<div class="sec-head"><h3>바로 이어서</h3><button class="more" data-act="nav" data-view="library">자료함 전체</button></div>' +
+    h += '<div class="sec-head"><h3>바로 이어서</h3><button class="more" data-act="nav" data-view="library">지식 전체</button></div>' +
       '<div class="quick">' +
         '<button class="tile" data-act="start-all-cards"><span class="ic">' + icon('cards', 17) + '</span><span class="t">플래시카드</span><span class="d">전체 카테고리 카드부터 빠르게</span></button>' +
         '<button class="tile teal" data-act="start-weak"><span class="ic">' + icon('target', 17) + '</span><span class="t">약점 집중</span><span class="d">자주 틀린 항목만 모아서</span></button>' +
@@ -940,19 +1093,20 @@
   }
 
   /* ============================================================
-     자료함
+     지식 (예전 이름: 자료함)
      ============================================================ */
   function renderLibrary() {
     var totalItems = allItems().length;
     var h = appbar({
-      eyebrow: '내 학습 자료',
-      title: '자료함',
+      eyebrow: '내 지식',
+      title: '지식',
       sub: db.decks.length + '개 카테고리 · ' + totalItems + '개 학습 항목',
-      actions: '<button class="iconbtn accent" data-act="nav" data-view="add" aria-label="자료 추가">' + icon('plus', 20) + '</button>'
+      actions: '<button class="iconbtn accent" data-act="nav" data-view="add" aria-label="지식 추가">' + icon('plus', 20) + '</button>'
     });
+    h += '<button class="btn primary" style="margin-top:10px" data-act="add-knowledge">' + icon('plus', 17) + '지식 추가</button>';
     if (!db.decks.length) {
-      return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 내 자료가 없어요</b><span>업무 메모나 회의록을 붙여넣어 첫 카테고리를 만들어 보세요.</span>' +
-        '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">내 첫 업무 메모 추가하기</button></div>';
+      return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 내 지식이 없어요</b><span>업무 메모나 회의록을 붙여넣어 첫 카테고리를 만들어 보세요.</span>' +
+        '<button class="btn primary" style="margin-top:14px" data-act="add-knowledge">지식 추가하기</button></div>';
     }
     db.decks.forEach(function (d, i) { h += deckRow(d, i); });
     h += '<div class="sec-head"><h3>학습 팁</h3></div><p class="muted">메모를 추가하면 AI가 기존 카테고리를 먼저 보고 알맞은 곳에 지식 노트로 쌓습니다. <b>새 각도로 출제</b>를 누르면 축적된 내 노트에서 매번 다른 유형·각도의 문제를 새로 만듭니다.</p>';
@@ -1019,7 +1173,7 @@
     renderEdit();
   }
 
-  function closeEdit() { ui.edit = null; modalEl.innerHTML = ''; }
+  function closeEdit() { ui.edit = null; closeModal(); }
 
   function editField(label, id, value, opts) {
     opts = opts || {};
@@ -1033,6 +1187,7 @@
     var deck = e ? deckById(e.deckId) : null;
     var item = deck ? findDeckItem(deck, e.kind, e.id) : null;
     if (!e || !item) { modalEl.innerHTML = ''; return; }
+    var pre = uiSnapshot();
     var titleLabel = { memo: '메모 수정', note: '핵심 노트 수정', card: '플래시카드 수정', quiz: '퀴즈 수정' }[e.kind] || '수정';
     var body = '';
 
@@ -1085,6 +1240,7 @@
       '</div></div>';
     var saveBtn = modalEl.querySelector('[data-act="edit-save"]');
     if (saveBtn) saveBtn.scrollIntoView({ block: 'nearest' });
+    pushNav(pre);
   }
 
   function saveEdit() {
@@ -1236,7 +1392,7 @@
      자료 추가
      ============================================================ */
   function renderAdd() {
-    var h = appbar({ eyebrow: '새 학습 자료', title: '자료 추가', sub: '메모·회의록을 내 카테고리에 쌓기' });
+    var h = appbar({ eyebrow: '새 지식', title: '지식 추가', sub: '메모·회의록을 내 카테고리에 쌓기', back: true, backAct: 'nav-back' });
     var a = ui.add;
 
     if (a.stage === 'form') {
@@ -1565,7 +1721,7 @@
      설정
      ============================================================ */
   function renderSettings() {
-    var h = appbar({ eyebrow: '앱 설정', title: '설정', back: true, backAct: 'nav-home' });
+    var h = appbar({ eyebrow: '앱 설정', title: '설정', back: true, backAct: 'nav-back' });
     var masked = apiKey ? dispMasked(apiKey) : '';
     h += '<div class="sec-head" style="margin-top:4px"><h3>AI 연결 (Gemini)</h3></div>';
     h += '<div class="set-group">' +
@@ -1630,6 +1786,7 @@
 
   /* ---------- PIN 설정·변경·해제 ---------- */
   function openPinForm(mode) {
+    var pre = uiSnapshot();
     var title = mode === 'change' ? 'PIN 변경' : mode === 'remove' ? 'PIN 해제' : 'PIN 설정';
     var h = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="' + title + '">' +
       '<h3>' + title + '</h3>' +
@@ -1651,6 +1808,7 @@
         '<button class="btn primary" data-act="pin-save" data-mode="' + mode + '">' + (mode === 'remove' ? '잠금 해제' : '저장') + '</button></div>' +
       '</div></div>';
     modalEl.innerHTML = h;
+    pushNav(pre);
   }
 
   function pinFieldVal(id) { var el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; }
@@ -1673,7 +1831,7 @@
   function afterCurrentPinOk(mode, n1, n2) {
     if (mode === 'remove') {
       removePin();
-      modalEl.innerHTML = '';
+      closeModal();
       render();
       toast('PIN 잠금을 해제했어요.');
       return;
@@ -1681,7 +1839,7 @@
     if (!/^\d{4,6}$/.test(n1)) { setErrText('pinErr', '새 PIN을 숫자 4~6자리로 입력해 주세요.'); return; }
     if (n1 !== n2) { setErrText('pinErr', '새 PIN 확인이 일치하지 않아요.'); return; }
     savePin(n1).then(function (rec) {
-      modalEl.innerHTML = '';
+      closeModal();
       render();
       toast(Number(rec.len) + '자리 PIN을 저장했어요. 다음에 앱을 열면 PIN을 묻습니다.');
     }).catch(function (e) {
@@ -1696,6 +1854,7 @@
 
   function startSession(opts) {
     opts = opts || {};
+    var pre = uiSnapshot();
     var pool;
     if (opts.items && opts.items.length) {
       pool = opts.items.filter(function (it) { return !!itemOf(it.key); });
@@ -1761,9 +1920,12 @@
       done: false
     };
     ui.gen = null;
+    var inSession = ui.view === 'study';
     ui.view = 'study';
+    if (modalEl) modalEl.innerHTML = '';
     render();
     screenEl.scrollTop = 0;
+    if (inSession) replaceNav(); else pushNav(pre);
   }
 
   function currentItem() {
@@ -2035,6 +2197,15 @@
     return /not found|is not found for API version|does not exist|not supported for generateContent|is not supported for this API version|unsupported model/i.test(msg);
   }
 
+  /* v1.6.0: 구글 AI 서버가 잠시 혼잡한 응답(503·502·504·429, high demand·overloaded·unavailable)인지 판별합니다. */
+  function transientError(status, body) {
+    if (status === 503 || status === 502 || status === 504 || status === 429) return true;
+    var msg = '';
+    try { msg = (JSON.parse(body).error || {}).message || ''; } catch (e) { msg = String(body || ''); }
+    return /high demand|overload|unavailable|temporarily|try again|rate limit/i.test(msg);
+  }
+  function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+
   /* generateContent 한 번 호출 — 결과를 상태 객체로 돌려줍니다(예외로 던지지 않음). */
   async function geminiGenerate(model, bodyReq) {
     var out = { ok: false };
@@ -2049,8 +2220,12 @@
     if (!out.res.ok) {
       var txt = ''; try { txt = await out.res.text(); } catch (e) {}
       out.status = out.res.status;
+      out.body = txt;
       out.modelMissing = modelMissingError(out.res.status, txt);
+      out.transient = !out.modelMissing && transientError(out.res.status, txt);
       out.error = new Error(apiError(out.res.status, txt));
+      out.error.status = out.res.status;
+      out.error.transient = out.transient;
       return out;
     }
     var data = {};
@@ -2435,44 +2610,95 @@
     };
 
     var original = settings.model || DEFAULT_MODEL;
-    var queue = [original];
+    var MAX_ATTEMPTS = 4;          // 한 요청당 최대 4번(같은 모델 1회 재시도 + 다른 모델 우회 포함)
     var tried = {};
-    var switched = false;
-    var listed = false;
+    var attempts = 0;
+    var sameRetryDone = false;
+    var listFetched = false;
+    var extra = [];                // models.list로 확인한 실제 모델
+    var model404 = false;          // 404로 모델을 바꾼 적이 있는지
+    var congestion = false;        // 503·429 등 혼잡이 있었는지
+    var congestionStatus = 0;
     var lastErr = null;
+    var model = original;
+    var repeatModel = null;        // 혼잡 시 같은 모델을 한 번 더 시도할 때 쓰는 표시
 
-    while (queue.length) {
-      var model = queue.shift();
-      if (!model || tried[model]) continue;
+    /* 순위(rankModels) 차례의 후보 목록: 현재 모델 다음 순위부터 씨서 우회합니다. */
+    function candidates() {
+      var all = mergedModels();
+      if (extra.length) {
+        extra.forEach(function (m) { if (all.indexOf(m) < 0) all.push(m); });
+      }
+      return rankModels(all);
+    }
+    function nextCandidate() {
+      var list = candidates();
+      for (var i = 0; i < list.length; i++) {
+        if (!tried[list[i]]) return list[i];
+      }
+      return null;
+    }
+
+    while (attempts < MAX_ATTEMPTS) {
+      if (!model) break;
+      if (tried[model] && repeatModel !== model) { model = nextCandidate(); continue; }
+      if (repeatModel === model) repeatModel = null;
       tried[model] = true;
+      attempts += 1;
+
       var r = await geminiGenerate(model, bodyReq);
+
       if (r.ok) {
-        if (switched) {
-          /* 이어서 앱이 자기 안내 토스트를 띄우므로, 자동 연결 안내는 그 뒤(2.7초)에 보여 줍니다. */
+        if (model !== original && model404) {
+          /* v1.5.2: 키에 없는 모델을 동작하는 모델로 바꾸고 설정에도 저장합니다. */
           var changed = setWorkingModel(model, false);
           if (changed) setTimeout(function () { toast('지원되는 모델(' + model + ')로 자동 연결했어요'); }, 2700);
+        } else if (model !== original && congestion) {
+          /* v1.6.0: 혼잡 우회는 이번 요청만 — 설정 모델은 덮어쓰지 않고 안내만 합니다. */
+          setTimeout(function () { toast('서버가 혼잡해 다른 모델(' + model + ')로 연결했어요'); }, 2700);
         }
         return r.value;
       }
-      lastErr = r.error;
-      /* 네트워크·키·한도 오류는 모델 문제가 아니므로 그대로 안내합니다. */
-      if (!r.modelMissing) throw r.error;
 
-      /* 404 / 모델 없음 → 남은 후보가 있으면 계속, 없으면 키의 실제 모델 목록을 받아 자동 재시도 */
-      if (queue.length) continue;
-      if (!listed) {
-        listed = true;
-        var found = null;
-        try { found = await refreshModelList(apiKey); } catch (e) { found = null; }
-        var pool = rankModels(found && found.length ? found : mergedModels());
-        pool.forEach(function (m) {
-          if (!tried[m] && queue.indexOf(m) < 0) queue.push(m);
-        });
-        queue = queue.slice(0, 4);
-        if (queue.length) switched = true;
+      lastErr = r.error;
+
+      /* 404 / 모델 없음 → 남은 후보를 이어서, 필요하면 키의 실제 모델 목록을 받아 재시도 */
+      if (r.modelMissing) {
+        model404 = true;
+        if (!listFetched) {
+          listFetched = true;
+          try {
+            var found = await refreshModelList(apiKey);
+            if (found && found.length) extra = found.slice(0, 40);
+          } catch (e) { /* 목록을 못 받아도 기본 후보로 계속 */ }
+        }
+        model = nextCandidate();
+        continue;
       }
+
+      /* v1.6.0 503·429 일시 혼잡 → 같은 모델을 0.9초 뒤 한 번 더, 그다음은 다음 순위 모델로 */
+      if (r.transient) {
+        congestion = true;
+        congestionStatus = r.status || 0;
+        if (attempts === 1 && !sameRetryDone) {
+          sameRetryDone = true;
+          await sleepMs(900);
+          repeatModel = model;   // 같은 모델로 한 번 더
+          continue;
+        }
+        model = nextCandidate();
+        continue;
+      }
+
+      /* 네트워크·키·요청 형식 오류는 모델을 바꿔도 같으므로 그대로 안내합니다. */
+      throw r.error;
     }
 
+    if (congestion && lastErr && lastErr.transient) {
+      throw new Error(congestionStatus === 429
+        ? '지금 구글 AI 서버에 요청이 몰려 처리하지 못했어요(요청 한도). 잠시 후 다시 시도해 주세요.'
+        : '지금 구글 AI 서버가 일시적으로 혼잡해요. 잠시 후 다시 시도해 주세요.');
+    }
     if (lastErr) {
       throw new Error(lastErr.message + ' 이 키에서 쓸 수 있는 다른 Gemini 모델로도 연결하지 못했어요. 설정의 「사용 가능한 모델 불러오기」로 모델을 골라 주세요.');
     }
@@ -2660,6 +2886,7 @@
     ui.view = 'deck';
     render();
     screenEl.scrollTop = 0;
+    replaceNav();   // 저장 후에는 지식 탭으로 돌아가도록 항목을 덮어씁니다
     toast((merged ? '「' + created.title + '」에 ' : '「' + created.title + '」을 만들고 ') + added + '개 항목을 쌓았어요');
   }
 
@@ -2716,6 +2943,7 @@
   }
 
   function openExportDialog() {
+    var pre = uiSnapshot();
     modalEl.innerHTML = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="백업 내보내기">' +
       '<h3>백업 내보내기</h3>' +
       '<p>비밀번호로 암호화한 백업을 권장합니다. 파일을 남이 열거나 잃어버린 기기에서 복사해도 비밀번호 없이는 내용을 볼 수 없습니다.</p>' +
@@ -2729,12 +2957,13 @@
         '<button class="btn ghost sm" data-act="export-plain">암호화 없이 평문 JSON</button>' +
         '<button class="btn ghost sm" data-act="export-cancel">취소</button>' +
       '</div></div></div>';
+    pushNav(pre);
   }
 
   function exportEncrypted(pw) {
     encryptBackup(buildPayload(), pw).then(function (box) {
       downloadJson(stringifyBox(box), 'hospital-management-study-' + today() + '.enc.json');
-      modalEl.innerHTML = '';
+      closeModal();
       toast('암호화 백업을 만들었어요. 비밀번호를 잊으면 복원할 수 없어요.');
     }).catch(function (e) {
       setErrText('expErr', e && e.message ? e.message : '암호화하지 못했어요.');
@@ -2755,6 +2984,7 @@
   }
 
   function openImportPassword(box, name) {
+    var pre = uiSnapshot();
     pendingEncrypted = box;
     modalEl.innerHTML = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="암호화 백업 열기">' +
       '<h3>암호화 백업 열기</h3>' +
@@ -2765,6 +2995,7 @@
       '<div class="btn-row"><button class="btn ghost" data-act="imp-cancel">취소</button>' +
         '<button class="btn primary" data-act="imp-open">열기</button></div>' +
       '</div></div>';
+    pushNav(pre);
   }
 
   function openEncryptedBackup() {
@@ -2778,7 +3009,7 @@
     if (btn) { btn.disabled = true; btn.textContent = '여는 중…'; }
     decryptBackup(box, pw).then(function (payload) {
       pendingEncrypted = null;
-      modalEl.innerHTML = '';
+      closeModal();
       restoreBackup(payload);
     }).catch(function (e) {
       if (btn) { btn.disabled = false; btn.textContent = '열기'; }
@@ -2817,6 +3048,7 @@
         ui.view = 'library'; ui.deckId = null; ui.session = null; ui.gen = null;
         ui.hosId = null; ui.histAi = null; ui.hist = blankHist();
         render();
+        replaceNav();
         toast('백업을 복원했어요.');
       }
     });
@@ -2834,20 +3066,30 @@
       case 'nav':
         navigate(el.getAttribute('data-view'));
         break;
-      case 'nav-home': navigate('home'); break;
+      case 'add-knowledge': navigate('add'); break;
+      case 'nav-home': homeRoot(); break;
       case 'nav-back':
-        if (ui.view === 'hospital') navigate('hospitals');
-        else if (ui.view === 'hospitals' || ui.view === 'settings' || ui.view === 'deck') navigate('home');
-        else history.length > 1 ? history.back() : navigate('home');
+      case 'deck-back':
+      case 'hosp-back':
+      case 'gen-cancel':
+        goBack();
         break;
-      case 'deck-back': navigate('library'); break;
-      case 'open-deck':
+      case 'exit-session': {
+        var left = ui.session ? ui.session.queue.length - ui.session.idx : 0;
+        goBack();
+        if (left > 0) toast('세션을 마쳤어요. 푼 항목은 저장됐어요.');
+        break;
+      }
+      case 'open-deck': {
+        var preDeck = uiSnapshot();
         ui.deckId = el.getAttribute('data-deck');
         ui.seg = 'notes';
         ui.revealed = {};
         ui.view = 'deck';
         render(); screenEl.scrollTop = 0;
+        pushNav(preDeck);
         break;
+      }
       case 'seg':
         ui.seg = el.getAttribute('data-seg');
         render();
@@ -2892,14 +3134,6 @@
       case 'variant-all': startVariantGen('all'); break;
       case 'variant-deck': startVariantGen(el.getAttribute('data-deck') || 'all'); break;
       case 'gen-retry': startVariantGen((ui.gen && ui.gen.scope) || 'all'); break;
-      case 'gen-cancel': {
-        var scope = ui.gen && ui.gen.scope;
-        ui.gen = null;
-        ui.view = scope && scope !== 'all' ? 'deck' : 'home';
-        if (ui.view === 'deck') ui.deckId = scope;
-        render(); screenEl.scrollTop = 0;
-        break;
-      }
 
       case 'flip': {
         var s = ui.session;
@@ -2942,16 +3176,6 @@
         render(); screenEl.scrollTop = 0;
         break;
       }
-      case 'exit-session': {
-        var s3 = ui.session;
-        var left = s3 ? s3.queue.length - s3.idx : 0;
-        ui.session = null;
-        ui.view = s3 && s3.deckId ? 'deck' : 'home';
-        ui.deckId = s3 && s3.deckId ? s3.deckId : null;
-        render(); screenEl.scrollTop = 0;
-        if (left > 0) toast('세션을 마쳤어요. 푼 항목은 저장됐어요.');
-        break;
-      }
       case 'summary-more': {
         ui.session = null;
         startSession({ mode: dueItems().length ? 'mixed' : 'all' });
@@ -2986,11 +3210,13 @@
         ui.add.interp = null;
         render();
         screenEl.scrollTop = 0;
+        replaceNav();
         break;
       case 'restart-gen':
         ui.add.stage = 'form'; ui.add.draft = null; ui.add.error = '';
         ui.add.interp = null;
         render();
+        replaceNav();
         break;
       case 'save-preview': saveDraft(); break;
       case 'save-direct': saveDirectCard(); break;
@@ -3039,9 +3265,9 @@
         exportEncrypted(pw1);
         break;
       }
-      case 'export-plain': exportData(); modalEl.innerHTML = ''; break;
-      case 'export-cancel': modalEl.innerHTML = ''; break;
-      case 'imp-cancel': pendingEncrypted = null; modalEl.innerHTML = ''; break;
+      case 'export-plain': exportData(); closeModal(); break;
+      case 'export-cancel': closeModal(); break;
+      case 'imp-cancel': pendingEncrypted = null; closeModal(); break;
       case 'imp-open': openEncryptedBackup(); break;
 
       /* 보안 (v1.5.0) */
@@ -3069,7 +3295,7 @@
       case 'pin-setup': openPinForm('setup'); break;
       case 'pin-change': openPinForm('change'); break;
       case 'pin-remove': openPinForm('remove'); break;
-      case 'pin-cancel': modalEl.innerHTML = ''; break;
+      case 'pin-cancel': closeModal(); break;
       case 'pin-save': savePinForm(el.getAttribute('data-mode')); break;
       case 'import-data': {
         var inp = document.createElement('input');
@@ -3091,7 +3317,7 @@
             seed();
             ui.view = 'home'; ui.session = null; ui.gen = null; ui.deckId = null; ui.add = blankAdd();
             ui.hosId = null; ui.histAi = null; ui.hist = blankHist(); ui.hosSearch = '';
-            render(); screenEl.scrollTop = 0;
+            homeRoot();
             toast('초기화했어요. 첫 메모를 넣어 보세요.');
           }
         });
@@ -3114,6 +3340,7 @@
             persist();
             ui.deckId = null; ui.view = 'library';
             render(); screenEl.scrollTop = 0;
+            replaceNav();
             toast('카테고리를 삭제했어요.');
           }
         });
@@ -3132,8 +3359,7 @@
           ed.kind === 'card' ? '이 플래시카드를 삭제할까요?' : '이 퀴즈를 삭제할까요?';
         confirmDialog({
           title: '삭제할까요?', message: msg, ok: '삭제', danger: true,
-          onOk: deleteEditItem,
-          onCancel: renderEdit
+          onOk: deleteEditItem
         });
         break;
       }
@@ -3143,7 +3369,7 @@
       case 'hosp-new': openHospForm(null); break;
       case 'hosp-edit': openHospForm(el.getAttribute('data-hosp')); break;
       case 'hosp-save': saveHospForm(el.getAttribute('data-id')); break;
-      case 'hosp-cancel': modalEl.innerHTML = ''; break;
+      case 'hosp-cancel': closeModal(); break;
       case 'hosp-delete': deleteHospital(el.getAttribute('data-hosp')); break;
       case 'hist-tag': ui.hist.tag = el.getAttribute('data-tag'); renderKeepScroll(); break;
       case 'hist-ai-tag': if (ui.histAi) ui.histAi.tag = el.getAttribute('data-tag'); renderKeepScroll(); break;
@@ -3155,7 +3381,7 @@
       case 'hist-edit': openHistEdit(el.getAttribute('data-id')); break;
       case 'hist-del': deleteHistCard(el.getAttribute('data-hosp'), el.getAttribute('data-id')); break;
       case 'hist-edit-save': saveHistEdit(); break;
-      case 'hist-edit-cancel': ui.histEdit = null; modalEl.innerHTML = ''; renderKeepScroll(); break;
+      case 'hist-edit-cancel': ui.histEdit = null; closeModal(); renderKeepScroll(); break;
       case 'hist-edit-del': deleteHistEntry(); break;
 
       case 'dialog-cancel': case 'dialog-ok': break;
@@ -3260,7 +3486,7 @@
       return;
     }
     if (ev.key === 'Escape' && modalEl.innerHTML) {
-      modalEl.innerHTML = '';
+      closeModal();
     }
     if (ev.key === ' ' && ui.view === 'study' && ui.session && !ui.session.done) {
       var cur = currentItem();
@@ -3296,12 +3522,14 @@
       a.error = '';
       render();
       screenEl.scrollTop = 0;
+      replaceNav();   // 추가 화면 안에서는 한 항목만 — 뒤로가기는 들어온 화면(지식 탭)으로
       toast('AI 해석을 확인해 주세요. 고친 내용으로 문제를 만듭니다.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
       a.stage = 'form';
       a.error = err && err.message ? err.message : '해석에 실패했어요.';
       render();
+      replaceNav();
       toast(a.error, true);
     });
   }
@@ -3347,12 +3575,14 @@
       a.error = '';
       render();
       screenEl.scrollTop = 0;
+      replaceNav();
       toast('AI가 ' + (draft.notes.length + draft.cards.length + draft.quizzes.length) + '개 항목을 만들었어요. 확인 후 저장하세요.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
       a.stage = 'confirm';
       a.error = err && err.message ? err.message : '생성에 실패했어요.';
       render();
+      replaceNav();
       toast(a.error, true);
     });
   }
@@ -3372,11 +3602,15 @@
     if (offlineBlocked()) return;
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
     if (!hasKnowledge()) { toast('먼저 내 업무 메모를 추가해 주세요.', true); return; }
+    var pre = uiSnapshot();
+    var inInner = ui.view === 'gen' || ui.view === 'study';
     ui.session = null;
     ui.gen = { scope: scope || 'all', step: 0, stage: 'loading', error: '' };
     ui.view = 'gen';
+    if (modalEl) modalEl.innerHTML = '';
     render();
     screenEl.scrollTop = 0;
+    if (inInner) replaceNav(); else pushNav(pre);
     var timers = [];
     timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 1; render(); } }, 1500));
     timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 2; render(); } }, 3600));
@@ -3452,6 +3686,7 @@
   function openHospital(id) {
     var hp = hospitalById(id);
     if (!hp) { toast('병원을 찾지 못했어요.', true); return; }
+    var pre = uiSnapshot();
     ui.hosId = hp.id;
     ui.hist = blankHist();
     ui.histAi = null;
@@ -3460,6 +3695,7 @@
     ui.view = 'hospital';
     render();
     screenEl.scrollTop = 0;
+    pushNav(pre);
   }
 
   /* ---------- 병원 목록 ---------- */
@@ -3658,6 +3894,7 @@
 
   /* ---------- 병원 정보 폼 ---------- */
   function openHospForm(id) {
+    var pre = uiSnapshot();
     var hp = id ? hospitalById(id) : null;
     var v = hp || { name: '', dept: '', contact: '', memo: '', tags: [] };
     modalEl.innerHTML =
@@ -3678,6 +3915,7 @@
         '<div class="btn-row"><button class="btn ghost" data-act="hosp-cancel">취소</button>' +
           '<button class="btn primary" data-act="hosp-save" data-id="' + (hp ? hp.id : '') + '">' + (hp ? '저장' : '추가') + '</button></div>' +
       '</div></div>';
+    pushNav(pre);
   }
 
   function saveHospForm(id) {
@@ -3696,7 +3934,7 @@
       db.hospitals.push(hp);
     }
     persist();
-    modalEl.innerHTML = '';
+    closeModal();
     renderKeepScroll();
     toast(id ? '병원 정보를 수정했어요.' : '병원을 추가했어요 · ' + hp.name);
   }
@@ -3714,6 +3952,7 @@
         persist();
         ui.view = 'hospitals';
         render(); screenEl.scrollTop = 0;
+        replaceNav();
         toast('병원을 삭제했어요.');
       }
     });
@@ -3754,6 +3993,7 @@
 
   /* ---------- 히스토리 수정 모달 ---------- */
   function openHistEdit(histId) {
+    var pre = uiSnapshot();
     var hp = hospitalById(ui.hosId) || (db.hospitals || []).filter(function (h) {
       return (h.history || []).some(function (e) { return e.id === histId; });
     })[0];
@@ -3772,6 +4012,7 @@
           '<button class="btn ghost" style="flex:.9" data-act="hist-edit-cancel">취소</button>' +
           '<button class="btn primary" style="flex:1.3" data-act="hist-edit-save">저장</button></div>' +
       '</div></div>';
+    pushNav(pre);
   }
 
   function saveHistEdit() {
@@ -3791,7 +4032,7 @@
     en.updatedAt = nowIso();
     hp.updatedAt = nowIso();
     persist();
-    modalEl.innerHTML = '';
+    closeModal();
     ui.histEdit = null;
     renderKeepScroll();
     toast('기록을 수정했어요.');
@@ -3809,12 +4050,11 @@
       onOk: function () {
         hp.history = hp.history.filter(function (x) { return x.id !== ed.id; });
         persist();
-        modalEl.innerHTML = '';
+        closeModal();
         ui.histEdit = null;
         renderKeepScroll();
         toast('기록을 삭제했어요.');
-      },
-      onCancel: function () { openHistEdit(ed.id); }
+      }
     });
   }
 
@@ -3953,7 +4193,7 @@
      탭바 & 렌더
      ============================================================ */
   function renderTabbar() {
-    var show = ['home', 'library', 'hospitals', 'add', 'stats'].indexOf(ui.view) >= 0;
+    var show = TAB_VIEWS.indexOf(ui.view) >= 0;
     tabbarEl.className = 'tabbar' + (show ? '' : ' hidden');
     if (!show) { tabbarEl.innerHTML = ''; return; }
     var due = dueItems().length;
@@ -3984,7 +4224,7 @@
     screenEl.innerHTML = html;
     if (ui.view === 'hospitals') applyHospFilter();
     if (ui.view === 'hospital') applyHistFilter();
-    screenEl.classList.toggle('no-tabs', ['home', 'library', 'hospitals', 'add', 'stats'].indexOf(ui.view) < 0);
+    screenEl.classList.toggle('no-tabs', TAB_VIEWS.indexOf(ui.view) < 0);
     renderTabbar();
   }
 
@@ -3994,6 +4234,7 @@
   function boot() {
     load();
     installNetGuard();
+    initNav();
     if (hasPin()) showLock();
     else render();
     if ('serviceWorker' in navigator) {
@@ -4037,6 +4278,7 @@
         hasInterp: !!ui.add.interp, interpText: ui.add.interpText || '',
         interpCat: ui.add.interpCat || '',
         pinSet: hasPin(), pinLen: pinRecord ? Number(pinRecord.len) : 0, locked: locked,
+        navIndex: navIndex, navDepth: navStack.length, tabs: TABS.map(function (t) { return t.label; }),
         pinStored: (function () { try { return localStorage.getItem(PIN_KEY) || ''; } catch (e) { return ''; } })(),
         offlineMode: offlineMode(), privacyMask: maskOn(),
         keyDisplay: apiKey ? dispMasked(apiKey) : '',

@@ -5,7 +5,11 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v1.5.2)
+검증 범위 (v1.6.0)
+- 하단 탭 4개(홈·지식·병원·통계) · '추가' 탭 없음 · '자료함' → '지식' 이름 변경
+- 지식 탭 앱바 + 버튼·본문 '+ 지식 추가' 버튼에서 지식 추가 화면(1단계 AI 의도 확인 → 2단계 문제 생성) 진입·뒤로 복귀
+- 안드로이드 뒤로가기(History API·popstate): 모달 닫기 → 서브 화면에서 목록·탭으로 복귀 → 홈이 아닌 탭에서 홈 탭으로 → 홈 루트에서만 기본 뒤로가기
+- Gemini 503·429 일시 혼잡: 같은 모델 1회 재시도 → 다른 모델 자동 우회(최대 4회) → 우회 성공 토스트, 전 모델 혼잡 시 한국어 안내
 - 앱 이름/매니페스트/서비스 워커 캐시 버전
 - Gemini 모델 자동 탐색·폴백: 키에 없는 모델을 골랐을 때 404 → v1beta/models 조회(generateContent 지원 모델만) → flash 계열 우선 자동 재시도 → 설정 모델 자동 갱신·토스트, 설정의 '사용 가능한 모델 불러오기' 및 연결 테스트의 모델 목록 반영
 - 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
@@ -257,6 +261,32 @@ def state(pg):
     return pg.evaluate('window.HMS ? window.HMS.getState() : null')
 
 
+def go_home(pg):
+    """탭바가 없는 화면(설정·상세·학습)에서는 뒤로 버튼으로 빠져나온 뒤 홈 탭으로 이동합니다."""
+    for _ in range(6):
+        if pg.locator('.tabbar:not(.hidden)').count():
+            break
+        back = pg.locator('.appbar [data-act="nav-back"], .appbar [data-act="deck-back"], '
+                          '.appbar [data-act="hosp-back"], .appbar [data-act="exit-session"], '
+                          '.appbar [data-act="gen-cancel"]')
+        if back.count() == 0:
+            break
+        back.first.click()
+        pg.wait_for_timeout(400)
+    if pg.locator('.tab[data-view="home"]:visible').count():
+        pg.click('.tab[data-view="home"]')
+        pg.wait_for_timeout(300)
+
+
+def open_add(pg):
+    """지식 추가 화면으로 진입합니다(v1.6.0: '추가' 탭이 없어져 지식 탭의 버튼을 씁니다)."""
+    if pg.locator('[data-act="add-knowledge"]:visible').count() == 0:
+        pg.locator('.tab[data-view="library"]').first.click()
+        pg.wait_for_timeout(350)
+    pg.locator('[data-act="add-knowledge"]:visible').first.click()
+    pg.wait_for_timeout(350)
+
+
 def prompt_of(body):
     try:
         payload = json.loads(body or '{}')
@@ -409,10 +439,8 @@ def run_model_fallback_section(browser):
     check('모델 선택: 사용 가능한 모델 불러오기 버튼', p4.locator('[data-act="fetch-models"]').count() == 1)
 
     # AI 호출 → 404 → models.list → 자동 재시도
-    p4.click('[data-act="nav-home"]')
-    p4.wait_for_timeout(250)
-    p4.click('.tab[data-view="add"]')
-    p4.wait_for_timeout(250)
+    go_home(p4)
+    open_add(p4)
     p4.fill('#addText', MEMO_1)
     p4.wait_for_timeout(120)
     p4.click('[data-act="extract"]')
@@ -434,8 +462,7 @@ def run_model_fallback_section(browser):
           s4 and s4['models'])
 
     # 설정의 '사용 가능한 모델 불러오기' 버튼
-    p4.click('.tab[data-view="home"]')
-    p4.wait_for_timeout(250)
+    go_home(p4)
     p4.click('[data-act="nav"][data-view="settings"]')
     p4.wait_for_timeout(300)
     p4.click('[data-act="fetch-models"]')
@@ -561,8 +588,7 @@ def run_security_section(browser):
     p3.click('[data-act="toggle-privacy"]')
     p3.wait_for_timeout(350)
     check('마스킹: 끄기', state(p3)['privacyMask'] is False)
-    p3.click('[data-act="nav-home"]')
-    p3.wait_for_timeout(250)
+    go_home(p3)
     p3.click('.tab[data-view="hospitals"]')
     p3.wait_for_timeout(300)
     check('마스킹 끄면 원본 표시', SEC_HOSP in p3.inner_text('.hcard'))
@@ -582,16 +608,14 @@ def run_security_section(browser):
     p3.wait_for_timeout(2700)  # 토스트가 사라진 화면 저장
     p3.screenshot(path=os.path.join(OUT_DIR, 'live_offline_mode.png'))
     before = sec_calls['n']
-    p3.click('[data-act="nav-home"]')
-    p3.wait_for_timeout(300)
+    go_home(p3)
     p3.click('[data-act="variant-all"]')
     p3.wait_for_timeout(700)
     check('오프라인: 새 각도 출제 차단 안내', '외부 전송 차단' in p3.inner_text('#toast'), p3.inner_text('#toast'))
     check('오프라인: 새 각도 출제 요청 0건', sec_calls['n'] == before, sec_calls['n'])
     check('오프라인: 화면 이동 없음', state(p3)['view'] == 'home', state(p3)['view'])
-    p3.click('.tab[data-view="add"]')
-    p3.wait_for_timeout(350)
-    check('오프라인: 자료 추가 화면 안내', '외부 전송 차단 모드' in p3.inner_text('.screen'))
+    open_add(p3)
+    check('오프라인: 지식 추가 화면 안내', '외부 전송 차단 모드' in p3.inner_text('.screen'))
     p3.fill('#addText', '오프라인 테스트용 메모입니다. 병상 가동률 82%와 삭감률 2.6%를 확인했다.')
     p3.wait_for_timeout(200)
     p3.click('[data-act="extract"]')
@@ -612,6 +636,7 @@ def run_security_section(browser):
     cards_n = p3.evaluate("JSON.parse(localStorage.getItem('hms.db.v1')).decks[0].cards.length")
     check('오프라인: 직접 만들기 저장', cards_n == 2 and '카드를 저장했어요' in p3.inner_text('#toast'), cards_n)
     # 바로 저장은 그대로 동작
+    go_home(p3)
     p3.click('.tab[data-view="hospitals"]')
     p3.wait_for_timeout(350)
     p3.locator('.hcard').first.click()
@@ -643,9 +668,7 @@ def run_security_section(browser):
     p3.click('[data-act="exit-session"]')
     p3.wait_for_timeout(400)
     # 다시 끄기
-    if p3.locator('.tab[data-view="home"]').count() == 0:
-        p3.click('[data-act="nav-home"]')
-        p3.wait_for_timeout(300)
+    go_home(p3)
     p3.click('[data-act="nav"][data-view="settings"]')
     p3.wait_for_timeout(300)
     p3.click('[data-act="toggle-offline"]')
@@ -830,6 +853,248 @@ def run_security_section(browser):
     c3.close()
 
 
+def run_history_section(browser):
+    """v1.6.0 — 안드로이드 뒤로가기(History API·popstate)와 4탭 구조 검증."""
+    c5 = browser.new_context(
+        viewport={'width': 390, 'height': 844}, device_scale_factor=2,
+        is_mobile=True, has_touch=True, locale='ko-KR', timezone_id='Asia/Seoul',
+    )
+    p5 = c5.new_page()
+    errors = []
+    p5.on('pageerror', lambda e: errors.append(str(e)))
+    p5.route('**/generativelanguage.googleapis.com/**', handle_gemini)
+    p5.goto(BASE_URL, wait_until='networkidle', timeout=60000)
+    p5.evaluate("(v) => { localStorage.clear(); localStorage.setItem('hms.db.v1', v); localStorage.setItem('hms.gemini.key', '%s'); }" % TEST_KEY,
+                json.dumps(SEC_DB, ensure_ascii=False))
+    p5.reload(wait_until='networkidle')
+    p5.wait_for_timeout(700)
+    s5 = state(p5)
+    check('뒤로가기: 시작은 홈 루트 1항목', s5 and s5['view'] == 'home' and s5['navDepth'] == 1 and s5['navIndex'] == 0,
+          (s5['view'], s5['navDepth'], s5['navIndex']))
+    check('뒤로가기: 홈 루트는 history.state.hmsIdx 0', p5.evaluate('history.state && history.state.hmsIdx') == 0)
+
+    # 지식 탭 → 뒤로 → 홈 탭
+    p5.click('.tab[data-view="library"]')
+    p5.wait_for_timeout(350)
+    s5 = state(p5)
+    check('뒤로가기: 지식 탭은 히스토리 2항목', s5['navDepth'] == 2 and s5['navIndex'] == 1, (s5['navDepth'], s5['navIndex']))
+    p5.click('.tab[data-view="library"]')   # 같은 탭 재탭은 쌓지 않음
+    p5.wait_for_timeout(250)
+    check('뒤로가기: 같은 탭 재탭은 항목 추가 없음', state(p5)['navDepth'] == 2, state(p5)['navDepth'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 지식 → 홈 탭', state(p5)['view'] == 'home', state(p5)['view'])
+
+    # 지식 → 카테고리 상세 → 뒤로 → 지식 → 뒤로 → 홈
+    p5.click('.tab[data-view="library"]')
+    p5.wait_for_timeout(300)
+    p5.locator('.deck').first.click()
+    p5.wait_for_timeout(400)
+    check('뒤로가기: 카테고리 상세 열림', state(p5)['view'] == 'deck' and p5.inner_text('h1') == '보안 점검 카테고리', p5.inner_text('h1'))
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 카테고리 상세 → 지식 목록', state(p5)['view'] == 'library', state(p5)['view'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 지식 → 홈', state(p5)['view'] == 'home', state(p5)['view'])
+
+    # 앱 안의 뒤로(←) 버튼과 브라우저 뒤로가기가 같은 히스토리를 쓴다
+    p5.click('.tab[data-view="library"]')
+    p5.wait_for_timeout(300)
+    p5.locator('.deck').first.click()
+    p5.wait_for_timeout(400)
+    p5.click('.appbar [data-act="deck-back"]')
+    p5.wait_for_timeout(600)
+    check('뒤로가기: 앱 뒤로 버튼 → 지식 목록', state(p5)['view'] == 'library', state(p5)['view'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    s5 = state(p5)
+    check('뒤로가기: 앱 버튼 뒤 브라우저 뒤로 → 홈(꼬임 없음)', s5['view'] == 'home', (s5['view'], s5['navIndex'], s5['navDepth']))
+
+    # 병원 탭 → 병원 상세 → 뒤로
+    p5.click('.tab[data-view="hospitals"]')
+    p5.wait_for_timeout(400)
+    p5.locator('.hcard').first.click()
+    p5.wait_for_timeout(450)
+    check('뒤로가기: 병원 상세 열림', state(p5)['view'] == 'hospital', state(p5)['view'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 병원 상세 → 병원 목록', state(p5)['view'] == 'hospitals', state(p5)['view'])
+
+    # 모달 열림 → 뒤로 → 닫힘(화면은 그대로)
+    p5.click('.tab[data-view="library"]')
+    p5.wait_for_timeout(300)
+    p5.locator('.deck').first.click()
+    p5.wait_for_timeout(400)
+    p5.click('[data-act="seg"][data-seg="cards"]')
+    p5.wait_for_timeout(250)
+    p5.locator('[data-act="edit"][data-kind="card"]').first.click()
+    p5.wait_for_timeout(350)
+    check('뒤로가기: 수정 모달 열림', p5.locator('.dialog').count() == 1)
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 모달 닫힘', p5.locator('.dialog').count() == 0)
+    check('뒤로가기: 모달 닫힌 뒤 카테고리 화면 유지', state(p5)['view'] == 'deck', state(p5)['view'])
+    # 모달 위 확인창 → 뒤로 → 확인창만 닫히고 수정 모달 복귀
+    p5.locator('[data-act="edit"][data-kind="card"]').first.click()
+    p5.wait_for_timeout(350)
+    p5.click('[data-act="edit-del"]')
+    p5.wait_for_timeout(350)
+    check('뒤로가기: 삭제 확인창 열림', '삭제할까요' in p5.inner_text('.dialog'), p5.inner_text('.dialog')[:60])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    dialog_txt = p5.inner_text('.dialog') if p5.locator('.dialog').count() else ''
+    check('뒤로가기: 확인창 닫히고 수정 모달 복귀', p5.locator('#edFront').count() == 1, dialog_txt[:60])
+    p5.click('[data-act="edit-cancel"]')
+    p5.wait_for_timeout(400)
+    check('뒤로가기: 수정 모달 닫기(취소)', p5.locator('.dialog').count() == 0)
+    check('뒤로가기: 모달 닫은 뒤 항목 수(모달 항목 반환)', state(p5)['navDepth'] == 4, (state(p5)['navDepth'], state(p5)['navIndex']))
+    p5.click('.appbar [data-act="deck-back"]')
+    p5.wait_for_timeout(600)
+    check('뒤로가기: 모달 닫은 뒤 앱 뒤로 버튼 → 지식 목록', state(p5)['view'] == 'library', state(p5)['view'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 이어서 브라우저 뒤로 → 직전 탭(병원)', state(p5)['view'] == 'hospitals', state(p5)['view'])
+    go_home(p5)
+    p5.wait_for_timeout(200)
+
+    # 홈 → 설정 → 뒤로 → 홈
+    p5.click('[data-act="nav"][data-view="settings"]')
+    p5.wait_for_timeout(350)
+    check('뒤로가기: 설정 열림', p5.inner_text('h1') == '설정', p5.inner_text('h1'))
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 설정 → 홈', state(p5)['view'] == 'home', state(p5)['view'])
+
+    # 지식 탭 → 지식 추가 → 뒤로 → 지식 탭
+    p5.click('.tab[data-view="library"]')
+    p5.wait_for_timeout(350)
+    open_add(p5)
+    check('뒤로가기: 지식 추가 화면', p5.inner_text('h1') == '지식 추가', p5.inner_text('h1'))
+    check('뒤로가기: 지식 추가 화면 앱바 뒤로 버튼', p5.locator('.appbar [data-act="nav-back"]').count() == 1)
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    check('뒤로가기: 지식 추가 → 지식 탭', state(p5)['view'] == 'library', state(p5)['view'])
+
+    # 학습 화면 → 뒤로 → 이전 화면
+    p5.click('.tab[data-view="home"]')
+    p5.wait_for_timeout(350)
+    p5.click('.hero-btn')
+    p5.wait_for_timeout(700)
+    s5 = state(p5)
+    check('뒤로가기: 학습 시작', s5['view'] == 'study' and s5['session'] is not None, s5['view'])
+    p5.go_back()
+    p5.wait_for_timeout(500)
+    s5 = state(p5)
+    check('뒤로가기: 학습 → 홈 복귀', s5['view'] == 'home' and s5['session'] is None, (s5['view'], s5['session']))
+    p5.go_back()
+    p5.wait_for_timeout(450)
+    check('뒤로가기: 홈에서 뒤로 → 직전 탭', state(p5)['view'] in ('library', 'hospitals', 'stats'), state(p5)['view'])
+    for _ in range(8):
+        if state(p5)['navIndex'] == 0:
+            break
+        p5.go_back()
+        p5.wait_for_timeout(400)
+    s5 = state(p5)
+    check('뒤로가기: 계속 뒤로 → 처음 연 홈 루트', s5['view'] == 'home' and s5['navIndex'] == 0, (s5['view'], s5['navIndex']))
+    check('뒤로가기: 홈 루트는 history.state.hmsIdx 0(다음 뒤로는 앱 종료)', p5.evaluate('history.state && history.state.hmsIdx') == 0)
+    check('뒤로가기 흐름 페이지 예외 0건', len(errors) == 0, errors[:3])
+    c5.close()
+
+
+def run_congestion_section(browser):
+    """v1.6.0 — Gemini 503·429 일시 혼잡 시 자동 재시도·다른 모델 우회."""
+    hits = {'all': [], 'recover': [], 'rate': []}
+
+    def make_handler(mode):
+        def handle_cong(route):
+            req = route.request
+            headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
+            if req.method == 'OPTIONS':
+                route.fulfill(status=204, headers=headers)
+                return
+            url = req.url
+            if 'generateContent' in url:
+                m = re.search(r'/models/([^:?]+):generateContent', url)
+                model = urllib.parse.unquote(m.group(1)) if m else ''
+                bucket = hits[mode]
+                bucket.append(model)
+                n = len(bucket)
+                if mode == 'all' or (mode == 'recover' and n <= 2):
+                    body = {'error': {'code': 503, 'status': 'UNAVAILABLE',
+                                      'message': 'The model is currently overloaded. Please try again later.'}}
+                    route.fulfill(status=503, headers=headers, body=json.dumps(body))
+                    return
+                if mode == 'rate':
+                    body = {'error': {'code': 429, 'status': 'RESOURCE_EXHAUSTED',
+                                      'message': 'You exceeded your current quota.'}}
+                    route.fulfill(status=429, headers=headers, body=json.dumps(body))
+                    return
+                prompt, cfg = prompt_of(req.post_data)
+                captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
+                body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
+                    interpret_response(prompt) if '[해석 규칙' in prompt else gen_response(prompt),
+                    ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
+                route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
+                return
+            if re.search(r'/v1beta/models(\?|$)', url):
+                route.fulfill(status=200, headers=headers, body=json.dumps({'models': [
+                    {'name': 'models/gemini-2.5-flash', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.5-pro', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.5-flash-lite', 'supportedGenerationMethods': ['generateContent']},
+                    {'name': 'models/gemini-2.0-flash', 'supportedGenerationMethods': ['generateContent']}]}))
+                return
+            route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
+        return handle_cong
+
+    labels = {'all': '모든 모델 503', 'recover': '503 2회 뒤 다른 모델로 성공', 'rate': '모든 모델 429'}
+    for mode in ('all', 'recover', 'rate'):
+        c6 = browser.new_context(
+            viewport={'width': 390, 'height': 844}, device_scale_factor=2,
+            is_mobile=True, has_touch=True, locale='ko-KR', timezone_id='Asia/Seoul',
+        )
+        p6 = c6.new_page()
+        errors = []
+        p6.on('pageerror', lambda e: errors.append(str(e)))
+        p6.route('**/generativelanguage.googleapis.com/**', make_handler(mode))
+        p6.goto(BASE_URL, wait_until='networkidle', timeout=60000)
+        p6.evaluate('''(v) => { localStorage.clear();
+            localStorage.setItem('hms.gemini.key', '%s');
+            localStorage.setItem('hms.settings.v1', JSON.stringify({ model: v, offlineOnly: false, privacyMask: false }));
+            localStorage.removeItem('hms.db.v1'); }''' % TEST_KEY, 'gemini-2.5-flash')
+        p6.reload(wait_until='networkidle')
+        p6.wait_for_timeout(600)
+        open_add(p6)
+        p6.fill('#addText', MEMO_1)
+        p6.wait_for_timeout(150)
+        p6.click('[data-act="extract"]')
+        p6.wait_for_timeout(9000 if mode != 'recover' else 8000)
+        s6 = state(p6)
+        calls = hits[mode]
+        if mode == 'all':
+            check('혼잡: 503에서 총 4회까지 재시도(같은 모델 1회 + 다른 모델)', len(calls) == 4, calls)
+            check('혼잡: 여러 모델로 우회 시도', len(set(calls)) >= 2 and calls[0] == calls[1] == 'gemini-2.5-flash', calls)
+            check('혼잡: 모든 모델 실패 시 한국어 안내', '지금 구글 AI 서버가 일시적으로 혼잡해요. 잠시 후 다시 시도해 주세요.' in p6.inner_text('.screen'),
+                  p6.inner_text('.screen')[-160:])
+            check('혼잡: 입력 화면 유지(작성 내용 보존)', s6['addStage'] == 'form' and '11월 4주 주간 운영회의' in p6.eval_on_selector('#addText', 'el => el.value'), s6['addStage'])
+            check('혼잡: 설정 모델은 덮어쓰지 않음', s6['model'] == 'gemini-2.5-flash', s6['model'])
+            check('혼잡: 혼잡 안내 토스트', '일시적으로 혼잡' in (s6['lastToast'] or ''), s6['lastToast'])
+        elif mode == 'recover':
+            check('혼잡 우회: 확인 화면까지 진행', s6['addStage'] == 'confirm', (s6['addStage'], calls))
+            check('혼잡 우회: 다른 모델로 성공', len(set(calls)) >= 2 and calls[-1] != 'gemini-2.5-flash', calls)
+            check('혼잡 우회: 다른 모델 연결 토스트', '서버가 혼잡해 다른 모델(' in (s6['lastToast'] or ''), s6['lastToast'])
+            check('혼잡 우회: 설정 모델 유지(영구 변경 없음)', s6['model'] == 'gemini-2.5-flash', s6['model'])
+            check('혼잡 우회: localStorage 모델도 유지',
+                  p6.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1')).model") == 'gemini-2.5-flash')
+        else:
+            check('한도(429): 재시도 후 안내', '잠시 후 다시 시도해 주세요' in p6.inner_text('.screen'), p6.inner_text('.screen')[-160:])
+            check('한도(429): 요청 한도 문구', '요청 한도' in p6.inner_text('.screen') or '요청 한도' in (s6['lastToast'] or ''), s6['lastToast'])
+            check('한도(429): 입력 화면 유지', s6['addStage'] == 'form', s6['addStage'])
+            check('한도(429): 4회까지 시도', len(calls) == 4, calls)
+        check('혼잡[%s] 페이지 예외 0건' % labels[mode], len(errors) == 0, errors[:3])
+        c6.close()
+
+
 def report():
     passed = sum(1 for _, ok, _ in results if ok)
     print('\n===== 결과: %d / %d 통과 =====' % (passed, len(results)))
@@ -876,9 +1141,10 @@ def main():
         check('샘플 주제 노출 없음', '병원 손익' not in pg.inner_text('.screen') and '의료법' not in pg.inner_text('.screen'))
         check('샘플 메모 칩 없음', pg.locator('[data-act="fill-memo"]').count() == 0)
         tab_labels = pg.locator('.tab .lbl').all_inner_texts()
-        check('하단 탭 5개 순서(홈·자료함·병원·추가·통계)', tab_labels == ['홈', '자료함', '병원', '추가', '통계'], tab_labels)
-        check('탭 5개 390px에서 안 넘침', pg.locator('.tabbar').evaluate('el => el.scrollWidth <= el.clientWidth + 1'))
-        check('탭 폭 균등', len(set(round(pg.locator('.tab').nth(i).bounding_box()['width']) for i in range(5))) == 1)
+        check('하단 탭 4개 순서(홈·지식·병원·통계)', tab_labels == ['홈', '지식', '병원', '통계'], tab_labels)
+        check('추가 탭 없음', pg.locator('.tab[data-view="add"]').count() == 0)
+        check('탭 4개 390px에서 안 넘침', pg.locator('.tabbar').evaluate('el => el.scrollWidth <= el.clientWidth + 1'))
+        check('탭 폭 균등', len(set(round(pg.locator('.tab').nth(i).bounding_box()['width']) for i in range(4))) == 1)
         overflow = pg.evaluate('document.documentElement.scrollWidth - window.innerWidth')
         check('가로 오버플로 없음', overflow <= 1, overflow)
 
@@ -886,7 +1152,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 1.5.2', '1.5.2' in pg.inner_text('.screen'))
+        check('버전 표시 1.6.0', '1.6.0' in pg.inner_text('.screen'))
         check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
@@ -899,11 +1165,9 @@ def main():
         check('연결 테스트 성공(모킹)', '연결됐어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
 
         # ---------- 3. 첫 메모 → 새 카테고리 정리 ----------
-        pg.click('[data-act="nav-home"]')
-        pg.wait_for_timeout(250)
-        pg.click('.tab[data-view="add"]')
-        pg.wait_for_timeout(250)
-        check('자료 추가 화면', pg.inner_text('h1') == '자료 추가')
+        go_home(pg)
+        open_add(pg)
+        check('지식 추가 화면', pg.inner_text('h1') == '지식 추가', pg.inner_text('h1'))
         pg.fill('#addText', MEMO_1)
         pg.wait_for_timeout(150)
         check('AI 생성 버튼 활성', pg.is_enabled('[data-act="extract"]'))
@@ -980,8 +1244,7 @@ def main():
         # ---------- 4. 두 번째 메모 → 기존 카테고리에 누적 ----------
         pg.click('[data-act="deck-back"]')
         pg.wait_for_timeout(250)
-        pg.click('.tab[data-view="add"]')
-        pg.wait_for_timeout(250)
+        open_add(pg)
         pg.fill('#addText', MEMO_2)
         pg.wait_for_timeout(120)
         pg.click('[data-act="extract"]')
@@ -1146,11 +1409,16 @@ def main():
         pg.click('[data-act="exit-session"]')
         pg.wait_for_timeout(250)
 
-        # ---------- 8. 자료함 / 통계 / 백업 ----------
+        # ---------- 8. 지식 / 통계 / 백업 ----------
         pg.click('.tab[data-view="library"]')
         pg.wait_for_timeout(300)
-        check('자료함 h1', pg.inner_text('h1') == '자료함')
-        check('자료함 카테고리 1개', pg.locator('.deck').count() == 1, pg.locator('.deck').count())
+        check('지식 h1', pg.inner_text('h1') == '지식', pg.inner_text('h1'))
+        check('지식 카테고리 1개', pg.locator('.deck').count() == 1, pg.locator('.deck').count())
+        check('지식 탭: 본문 지식 추가 버튼', pg.locator('[data-act="add-knowledge"]').count() >= 1)
+        check('지식 탭: 앱바 + 버튼', pg.locator('[data-act="nav"][data-view="add"]').count() == 1)
+        check('예전 이름(자료함) 노출 없음', '자료함' not in pg.inner_text('.screen'))
+        pg.wait_for_timeout(2700)
+        pg.screenshot(path=os.path.join(OUT_DIR, 'live_knowledge.png'))
         pg.click('.tab[data-view="stats"]')
         pg.wait_for_timeout(300)
         check('통계 화면', pg.inner_text('h1') == '학습 통계')
@@ -1185,8 +1453,7 @@ def main():
         check('복원 후 카테고리 유지', state(pg)['decks'] == 1)
 
         # ---------- 8b. 확인 단계에서 카테고리를 직접 바꿔 저장 ----------
-        pg.click('.tab[data-view="add"]')
-        pg.wait_for_timeout(300)
+        open_add(pg)
         pg.fill('#addText', MEMO_3)
         pg.wait_for_timeout(120)
         pg.click('[data-act="extract"]')
@@ -1500,8 +1767,8 @@ def main():
         check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
         check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
         sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
-        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.2' in sw_text)
-        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.2', pg.evaluate('window.HMS.version'))
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.6.0' in sw_text)
+        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.6.0', pg.evaluate('window.HMS.version'))
         check('샘플 스크립트 제거', 'samples.js' not in sw_text)
         try:
             urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
@@ -1520,7 +1787,7 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시 v1.5.2', any('hms-v1.5.2' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.6.0', any('hms-v1.6.0' in c for c in caches), caches)
 
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
@@ -1603,6 +1870,10 @@ def main():
             run_security_section(browser)
         if os.environ.get('HMS_SKIP_MODEL') != '1':
             run_model_fallback_section(browser)
+        if os.environ.get('HMS_SKIP_HIST') != '1':
+            run_history_section(browser)
+        if os.environ.get('HMS_SKIP_CONG') != '1':
+            run_congestion_section(browser)
 
         browser.close()
 
@@ -1621,6 +1892,18 @@ if __name__ == '__main__':
         with sync_playwright() as p:
             browser = p.chromium.launch(args=['--force-color-profile=srgb'])
             run_security_section(browser)
+            browser.close()
+        sys.exit(report())
+    if os.environ.get('HMS_HIST_ONLY') == '1':
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--force-color-profile=srgb'])
+            run_history_section(browser)
+            browser.close()
+        sys.exit(report())
+    if os.environ.get('HMS_CONG_ONLY') == '1':
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--force-color-profile=srgb'])
+            run_congestion_section(browser)
             browser.close()
         sys.exit(report())
     sys.exit(main())
