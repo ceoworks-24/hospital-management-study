@@ -879,6 +879,7 @@ def main():
         check('설정: 선택된 모델', pg.eval_on_selector('select[data-bind="model"]', 'e => e.value') == 'gemini-2.5-flash-lite',
               pg.eval_on_selector('select[data-bind="model"]', 'e => e.value'))
         check('설정: 자동 우회 안내', '자동 우회' in pg.inner_text('#modelNote'), pg.inner_text('#modelNote')[:60])
+        pg.screenshot(path=os.path.join(OUT_DIR, 'live_ai_settings.png'))
         go_home(pg)
 
         # ---------- 8a. 첫 모델 타임아웃 → 다음 빠른 모델(gemini-2.0-flash) 자동 우회 ----------

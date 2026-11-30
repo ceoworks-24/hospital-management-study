@@ -6,7 +6,25 @@
 - **저장소**: https://github.com/ceoworks-24/hospital-management-study
 - 화면 기준: 390 × 844 (Galaxy S23+). 데스크톱에서는 중앙 모바일 프레임으로 표시됩니다.
 - 외부 CDN·폰트·이미지 의존성 없음. 정적 파일만으로 동작합니다.
-- 현재 버전 **2.2.0** (서비스 워커 캐시 `hms-v2.2.0`)
+- 현재 버전 **2.2.1** (서비스 워커 캐시 `hms-v2.2.1`)
+
+## v2.2.1에서 달라진 점 — AI 응답 타임아웃 자동 우회 · 속도 개선
+
+증상: **"AI 응답이 22초 안에 오지 않아 중단했어요"** — gemini-2.5-flash가 혼잡하거나 느릴 때 22초 타임아웃에 자주 걸렸습니다.
+
+1. **기본 모델을 가장 가벼운 `gemini-2.5-flash-lite`로**
+   - 모델 순위도 **flash-lite → 2.0-flash → 2.5-flash → 2.0-flash-lite**(그다음 2.5-pro·키에서 확인된 모델) 순으로 빠른 모델부터 세움.
+   - 예전 기본 모델(`gemini-2.5-flash`)이 설정에 남아 있으면 앱을 열 때 **한 번만** 더 빠른 기본 모델로 옮기고 설정 화면에 안내합니다. 예전 모델도 목록에 남아 있어 다시 고를 수 있습니다.
+   - 설정 화면 모델 목록에 `권장 · 가장 빠름`(기본 모델) · `빠른 응답`(나머지 빠른 모델) 표시.
+
+2. **타임아웃이 나도 다음 빠른 모델로 자동 우회**
+   - 단일 시도 타임아웃을 **12초**로 줄였습니다(15·20문항 복습만 **20초**).
+   - 타임아웃(`AbortError`)을 503·429와 같은 **일시 지연(transient)** 으로 보고, 같은 모델을 다시 기다리지 않고 **곧바로 다음 빠른 모델로 재시도**합니다(요청당 최대 3회 시도).
+   - 우회 성공 시 **"응답이 지연되어 빠른 모델(gemini-2.0-flash)로 연결했어요"** 토스트만 띄우고 설정 모델은 바꾸지 않습니다.
+   - 모든 모델이 지연될 때만 **"AI 응답이 12초 안에 오지 않아 빠른 모델로 세 번 다시 시도했지만 모두 지연됐어요"** 로 안내하고 입력 화면을 그대로 둡니다.
+   - 503·429 혼잡 우회(같은 모델 1회 재시도 → 다음 모델), `thinkingConfig` 400 자동 제외, 404 모델 자동 교체는 그대로입니다.
+
+3. **그대로 유지** — 병원 막 메모 AI 매칭(v2.2.0), 복습 문제 수 선택(v2.1.0), 지식 허브(v2.0.0), 보안 4종, 안드로이드 뒤로가기, 백업·데이터 호환, PWA 오프라인.
 
 ## v2.2.0에서 달라진 점 — 병원 막 메모를 AI가 병원별로 구조화해 축적
 
@@ -179,7 +197,10 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
 Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSchema · generationConfig**를 캡처해 검사합니다.
 
-- 앱 이름 · 버전 2.2.0 · 서비스 워커 `hms-v2.2.0` 캐시
+- 앱 이름 · 버전 2.2.1 · 서비스 워커 `hms-v2.2.1` 캐시
+- AI 타임아웃 자동 우회(v2.2.1): 기본 모델 flash-lite · 기본 타임아웃 12초 · 모델 순위 flash-lite → 2.0-flash → 2.5-flash ·
+  설정 모델 목록의 권장·가장 빠름/빠른 응답 표시 · 첫 모델 지연 → 다음 빠른 모델(2.0-flash) 자동 우회 성공과 지연 안내 토스트 ·
+  모든 모델 지연 시 3회 시도 후 한국어 안내·입력 화면 유지 · 예전 기본 모델 자동 이동·목록 유지
 - 병원 막 메모(v2.2.0): 앱바 `+`·본문 버튼 진입 · AI 호출 1회 · 프롬프트에 등록 병원 목록/원문/지어내기 금지 ·
   스키마(병원 매칭·신규 5필드 + 날짜·구분·제목·요약·핵심 포인트) · `thinkingBudget: 0`
 - 기존 병원 매칭 → 확인 화면 미리보기 · 병원 검색 필터·선택 · 새 병원 토글·이름/지역/메모 · 제목·핵심 포인트 수정
@@ -193,16 +214,16 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSch
 - 지식 허브: 노트 수 · 노트/원문 메모 목록 · 검색(노트·메모) · 결과 없음 안내 · 노트 수정(요약·핵심 포인트) · 카테고리 이동
 - 전체 지식 복습: 기본 10문항 · `noteId`/`sourceQuote` 연결 · 4유형 · 세션 풀이 · 학습 완료 · 오늘 기록
 - 복습 문제 수 선택: 홈·카테고리 칩 4개(5·10·15·20) · 기본 10 · 선택값 localStorage 유지 · 프롬프트 `정확히 N문항` · 세션 문항 수 일치 ·
-  저장된 문제 복습 채우기 · 로컬 출제 5문제 이내 · 20문제는 짧은 타임아웃에서도 40초로 완주
+  저장된 문제 복습 채우기 · 로컬 출제 5문제 이내 · 20문제는 짧은 AI 타임아웃에서도 20초로 완주 · 지연 시 3개 모델 시도 후 중단
 - 전체 지식 다운로드: 지식 탭 버튼 · 형식 모달 · 빈 지식 안내 토스트 · `.doc` 파일명/워드 HTML/카테고리 h2/노트 h3/요약 인용/불릿/원문 메모 · `.md` BOM/구조/인용·불릿 · 모달 닫힘
 - 카테고리 복습: 해당 카테고리 노트만으로 출제
 - 키 없음/차단 모드: 로컬 문제로 복습, AI 호출 0건
-- `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 22초 타임아웃 안내 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
+- `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 22초 타임아웃 → 다음 빠른 모델 자동 우회 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**2026-11-30 라이브 검증: 277 / 277 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `57adb96`). 로컬 서버에서도 같은 277개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다.
+**2026-11-30 라이브 검증: 298 / 298 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `bf5f0dc`). 로컬 서버에서도 같은 298개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다.
 
-검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
+검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_ai_settings.png`(AI 모델 설정 · 권장·가장 빠름 표시) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
 ```bash
 python3 tools/verify_live.py                 # 라이브 URL
