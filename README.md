@@ -136,7 +136,8 @@ git push origin main
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
 Gemini 호출은 응답을 모킹하되, **전송된 프롬프트와 responseSchema를 캡처해 검사**합니다.
 
-- 앱 이름(title·manifest name/short_name·apple title), 앱 버전 1.3.0, 서비스 워커 `hms-v1.3.0` 캐시
+- 앱 이름(title·manifest name/short_name·apple title), 앱 버전 1.4.0, 서비스 워커 `hms-v1.4.0` 캐시
+- 하단 탭 5개(홈·자료함·병원·추가·통계) 순서·390px 균등 폭·가로 넘침 없음
 - 첫 실행 빈 상태(주제 0·샘플 없음·CTA)
 - 메모 → **1단계 AI 해석 확인**(카테고리 추천·`[확인 필요]`·확인 질문·직접 수정·`다시 입력`) → `이 내용 맞아요` → 2단계 미리보기(카테고리 선택) → 새 카테고리 저장 → 같은 카테고리에 두 번째 메모 누적
 - 해석 프롬프트(지어내기 금지·확인 필요 표시·문제 생성 금지)와 해석 스키마(`understoodSummary`·`clarificationQuestion` 필수, 카드·퀴즈 없음)
@@ -147,8 +148,10 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트와 responseSch
 - 변형 세션 4유형 혼합, 풀이 화면 “내 메모 근거”, 카드 뒷면 근거
 - 통계·백업(스키마 v2)·PWA·오프라인
 - v1 샘플 마이그레이션(샘플 제거, 사용자 자료 보존)
+- **병원별 히스토리(v1.4.0)**: 병원 추가·수정·삭제, 목록 카드(병원명·진료과·담당자/메모·태그·최근 기록·미완료 배지·기록 수), 병원명/진료과/태그 검색, 상세 기본 정보, `바로 저장`(날짜 기본 오늘·구분 5종·할 일 버튼/엔터 추가), 할 일 모아보기 체크·완료 접기, 기록 수정(날짜·구분·본문·할 일), 태그 필터·병원 내 검색, `AI로 정리 후 저장`(확인 화면·원문 대조·수정 후 저장), 히스토리 프롬프트·스키마(date/tag/summary/todos·tag 5종 enum·temperature 0.3), 백업에 병원 포함·복원, 병원 데이터 없는 구버전 백업 가져오기 호환
 
-**2026-11-30 라이브 검증: 140 / 140 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `32e9e13`). 로컬 서버에서도 같은 140개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
+**2026-11-30 라이브 검증: 243 / 243 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `f024936`). 로컬 서버에서도 같은 243개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
+검증 스크린샷: `live_hospitals.png`(병원 목록) · `live_hospital_detail.png`(병원 상세) · `live_confirm.png` · `live_home.png` · `live_study.png`.
 
 ```bash
 python3 tools/verify_live.py
