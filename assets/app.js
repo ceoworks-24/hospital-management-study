@@ -1,7 +1,8 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
-   v1.2.0
+   v1.3.0
+   - 자료 추가 2단계 흐름: ① AI가 함축적인 메모를 어떻게 이해했는지 먼저 확인(카테고리·해석·확인 질문, 직접 수정 가능) ② 확인된 내용으로 노트·카드·퀴즈 생성
    - 내가 추가한 자료만으로 공부 (기본 샘플 주제 제거, 빈 상태에서 첫 메모로 유도)
    - 메모를 기존 카테고리에 지식 노트로 누적 정리 (맞는 카테고리가 없으면 새로 생성)
    - 축적된 내 노트로 매번 다른 각도·다른 유형(OX·4지선다·빈칸·시나리오)의 문제를 새로 출제
@@ -9,7 +10,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.2.0';
+  var APP_VERSION = '1.3.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -386,6 +387,7 @@
     return {
       mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '',
       draft: null, targetSel: '__auto',
+      interp: null, interpText: '', interpCat: '__auto', interpNewTitle: '',
       directDeck: '', directTitle: '', directFront: '', directBack: ''
     };
   }
@@ -612,6 +614,7 @@
         (deckId ? '<button class="ed-link" data-act="edit" data-kind="memo" data-deck="' + esc(deckId) + '" data-id="' + esc(m.id) + '" aria-label="메모 수정">수정</button>' : '') +
         '<span>' + esc(dateLabel(String(m.addedAt || '').slice(0, 10))) + '</span></div>' +
       (m.summary ? '<p class="ms">' + esc(m.summary) + '</p>' : '') +
+      (m.understood ? '<p class="ms mu"><span class="lbl">내가 확인한 AI 해석</span>' + esc(m.understood) + '</p>' : '') +
       '<pre class="mt">' + esc(m.text || '') + '</pre></article>';
   }
 
@@ -851,12 +854,14 @@
     var h = appbar({ eyebrow: '새 학습 자료', title: '자료 추가', sub: '메모·회의록을 내 카테고리에 쌓기' });
     var a = ui.add;
 
-    h += '<div class="method">' +
-      '<button class="mcard' + (a.mode === 'ai' ? ' on' : '') + '" data-act="add-mode" data-mode="ai">' +
-        '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 정리해서 쌓기</span><span class="d">Gemini가 카테고리에 누적</span></button>' +
-      '<button class="mcard' + (a.mode === 'direct' ? ' on' : '') + '" data-act="add-mode" data-mode="direct">' +
-        '<span class="ic">' + icon('cards', 17) + '</span><span class="t">직접 만들기</span><span class="d">카드 한 장씩 바로 입력</span></button>' +
-    '</div>';
+    if (a.stage === 'form') {
+      h += '<div class="method">' +
+        '<button class="mcard' + (a.mode === 'ai' ? ' on' : '') + '" data-act="add-mode" data-mode="ai">' +
+          '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 정리해서 쌓기</span><span class="d">해석 확인 후 카테고리에 누적</span></button>' +
+        '<button class="mcard' + (a.mode === 'direct' ? ' on' : '') + '" data-act="add-mode" data-mode="direct">' +
+          '<span class="ic">' + icon('cards', 17) + '</span><span class="t">직접 만들기</span><span class="d">카드 한 장씩 바로 입력</span></button>' +
+      '</div>';
+    }
 
     if (a.mode === 'direct') return h + renderDirectForm();
 
@@ -866,6 +871,8 @@
     }
 
     if (a.stage === 'form') h += renderAddForm();
+    else if (a.stage === 'interpreting') h += renderInterpretLoading();
+    else if (a.stage === 'confirm') h += renderConfirm();
     else if (a.stage === 'loading') h += renderAddLoading();
     else if (a.stage === 'preview') h += renderPreview();
     return h;
@@ -884,12 +891,12 @@
 
     h += '<div class="note-box" style="margin-top:14px"><span class="ic">' + icon('library', 16) + '</span><div>' +
       (db.decks.length ? '지금까지 쌓은 카테고리 <b>' + db.decks.length + '개</b>를 AI가 먼저 보고, 알맞은 곳에 지식 노트로 쌓습니다. 맞는 곳이 없으면 새로 만듭니다.' : '첫 자료는 새 카테고리로 시작합니다.') +
-      '<br><b>내가 넣은 자료에 적힌 내용만으로</b> 노트와 문제를 만듭니다.</div></div>';
+      '<br>짧거나 함축적인 메모도 <b>AI가 이해한 내용을 먼저 보여 주고</b>, 확인·수정한 뒤에 문제를 만듭니다.</div></div>';
 
     var can = apiKey && a.text.trim().length >= 30;
     if (a.error) h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
-    h += '<div class="sticky-cta"><button class="btn primary" data-act="extract"' + (can ? '' : ' disabled') + '>' + icon('sparkles', 17) + 'AI로 정리하고 문제 만들기</button>' +
-      '<p class="help" style="text-align:center;margin-top:8px">' + (apiKey ? '모델 ' + esc(settings.model) + ' · 자료는 Google API로 전송됩니다' : 'API 키를 등록하면 이 버튼이 활성화돼요') + '</p></div>';
+    h += '<div class="sticky-cta"><button class="btn primary" data-act="extract"' + (can ? '' : ' disabled') + '>' + icon('sparkles', 17) + 'AI로 정리해 보기</button>' +
+      '<p class="help" style="text-align:center;margin-top:8px">' + (apiKey ? '먼저 AI가 메모를 어떻게 이해했는지 확인한 뒤, 문제를 만듭니다' : 'API 키를 등록하면 이 버튼이 활성화돼요') + '</p></div>';
     return h;
   }
 
@@ -907,6 +914,65 @@
       '<div class="field"><label for="directBack">답 (뒷면)</label><textarea class="textarea" id="directBack" data-bind="directBack" style="min-height:96px" placeholder="예: 퇴원 지연 원인을 줄이고, 검사·수술 일정을 묶어 병상 가동을 앞당긴다.">' + esc(a.directBack) + '</textarea></div>' +
       '<button class="btn primary" data-act="save-direct">' + icon('check', 17) + '카드로 저장</button>' +
       '<p class="help" style="text-align:center;margin-top:8px">저장한 카드는 오늘 복습 대기로 들어가요.</p>';
+    return h;
+  }
+
+  function renderInterpretLoading() {
+    var steps = ['메모 읽는 중', '의도와 맥락 풀어 보는 중', '내 카테고리와 맞춰 보는 중'];
+    var h = '<div class="steps">';
+    steps.forEach(function (s, i) {
+      var cls = i < ui.add.step ? 'done' : (i === ui.add.step ? 'run' : '');
+      h += '<div class="step ' + cls + '"><span class="sd">' + (i < ui.add.step ? '✓' : '') + '</span>' + s + '</div>';
+    });
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">AI가 메모를 어떻게 이해했는지 먼저 정리하고 있어요. 보통 3~8초 걸립니다.</p>';
+    return h;
+  }
+
+  function renderConfirm() {
+    var a = ui.add, d = a.interp;
+    if (!d) return '';
+    var rec = d.categoryMode === 'existing' ? deckById(d.categoryId) : null;
+    var sel = a.interpCat || '__auto';
+    if (sel !== '__auto' && sel !== '__new' && !deckById(sel)) sel = '__auto';
+    var autoLabel = rec ? 'AI 추천 · 「' + rec.title + '」에 넣기' : 'AI 추천 · 새 카테고리로 만들기';
+
+    var h = '<div class="flow"><span class="fs done">메모 입력</span><span class="fa">→</span><span class="fs on">의도 확인</span><span class="fa">→</span><span class="fs">문제 만들기</span></div>';
+    h += '<div class="confirm-head"><span class="kicker">1단계 · AI 해석 확인</span><h2>AI가 이렇게 이해했어요</h2>' +
+      '<p>맞는지 확인해 주세요. 틀렸거나 빠진 맥락은 아래에서 바로 고치면, 고친 내용으로 문제를 만듭니다.</p></div>';
+
+    if (a.error) h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
+
+    h += '<div class="field"><label for="interpCat">추천 카테고리 <span style="color:var(--slate-400);font-weight:600">(바꿀 수 있어요)</span></label>' +
+      '<select class="select" id="interpCat" data-i="cat">' +
+        '<option value="__auto"' + (sel === '__auto' ? ' selected' : '') + '>' + esc(autoLabel) + '</option>' +
+        db.decks.map(function (dk) {
+          return '<option value="' + dk.id + '"' + (sel === dk.id ? ' selected' : '') + '>' + esc(dk.title) + '</option>';
+        }).join('') +
+        '<option value="__new"' + (sel === '__new' ? ' selected' : '') + '>＋ 새 카테고리로 만들기</option>' +
+      '</select>' +
+      (rec && sel === '__auto' ? '<p class="help">이 카테고리에 ' + ((rec.memos || []).length + 1) + '번째 메모로 쌓입니다.</p>' : '') +
+    '</div>';
+
+    if (sel === '__new') {
+      h += '<div class="field"><label for="interpNewTitle">새 카테고리 이름</label>' +
+        '<input class="input" id="interpNewTitle" data-i="newTitle" value="' + esc(a.interpNewTitle || '') + '" placeholder="예: 병동 운영 효율"></div>';
+    }
+
+    h += '<div class="field"><label for="interpSummary">AI가 이해한 내용 <span style="color:var(--slate-400);font-weight:600">(직접 고칠 수 있어요)</span></label>' +
+      '<textarea class="textarea" id="interpSummary" data-i="summary" style="min-height:140px">' + esc(a.interpText || '') + '</textarea>' +
+      '<p class="help">틀린 해석은 지우고, 빠진 맥락은 덧붙여 주세요. <b>[확인 필요: …]</b> 표시는 AI가 확신하지 못한 부분이에요.</p></div>';
+
+    if (d.clarificationQuestion) {
+      h += '<div class="clarify"><span class="ic">' + icon('info', 15) + '</span><div><b>AI 확인 질문</b>' +
+        '<p>' + esc(d.clarificationQuestion) + '</p>' +
+        '<span class="hint">답이나 보충할 내용은 위 「AI가 이해한 내용」 칸에 이어서 적어 주세요.</span></div></div>';
+    }
+
+    h += '<details class="orig"><summary>원문 메모 보기</summary><pre>' + esc(a.text) + '</pre></details>';
+
+    var canGo = String(a.interpText || '').trim().length >= 5 && (sel !== '__new' || String(a.interpNewTitle || '').trim().length > 0);
+    h += '<div class="confirm-cta"><button class="btn primary" data-act="confirm-go"' + (canGo ? '' : ' disabled') + '>' + icon('check', 17) + '이 내용 맞아요 · 문제 만들기</button>' +
+      '<button class="btn ghost sm" data-act="interp-back">' + icon('back', 15) + '다시 입력</button></div>';
     return h;
   }
 
@@ -1454,7 +1520,71 @@
     required: ['items']
   };
 
-  function buildPrompt(memo, title) {
+  /* 1단계: 메모 해석 & 의도 확인 — 카테고리 추천 + 풀어 쓴 이해 + 확인 질문만 받습니다. */
+  var INTERPRET_SCHEMA = {
+    type: 'OBJECT',
+    properties: {
+      categoryMode: { type: 'STRING', enum: ['existing', 'new'] },
+      categoryId: { type: 'STRING' },
+      title: { type: 'STRING' },
+      understoodSummary: { type: 'STRING' },
+      clarificationQuestion: { type: 'STRING' }
+    },
+    required: ['categoryMode', 'title', 'understoodSummary', 'clarificationQuestion']
+  };
+
+  function buildInterpretPrompt(memo, title) {
+    return [
+      '당신은 병원 경영 실무 학습 앱에서, 사용자가 방금 적은 짧고 함축적인 업무 메모를 읽고 "사용자가 전하려는 내용"을 풀어 확인해 주는 도우미입니다.',
+      '지금은 문제·노트를 만들지 말고, 해석안만 만드세요. 사용자가 이 해석을 확인하거나 고친 뒤에 문제를 만들게 됩니다.',
+      '',
+      '[해석 규칙 — 지어내지 않기]',
+      '1. 메모에 적힌 내용과 그 문맥만으로 해석하세요. 메모에 없는 병원 경영 상식, 외부 사실, 통계, 법조문, 사례, 인물, 기관을 새로 지어내지 마세요.',
+      '2. 생략된 주어·목적어·인과관계는 문맥상 가장 자연스러운 의미로 풀어 쓰되, 원문에 없는 구체적 사실(숫자·기관·날짜·정책명)을 보태지 마세요.',
+      '3. 확실하지 않아 사용자 확인이 필요한 부분은 그 문장 끝에 [확인 필요: 무엇이 불확실한지] 형식으로 짧게 붙이세요.',
+      '4. understoodSummary는 한국어 2~4문장. 사용자가 읽고 "맞다/틀리다"를 바로 판단할 수 있게, 무엇에 대한 메모인지·핵심 주장·대상·목적·다음에 할 일이 드러나게 쓰세요.',
+      '5. 메모가 한 줄짜리라도 없는 맥락을 채워 넣지 말고, 아는 것과 확인이 필요한 것을 나눠 쓰세요.',
+      '',
+      '[카테고리 추천]',
+      '- 아래 [기존 카테고리] 중 이 메모를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
+      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
+      '- 메모 일부만 맞으면 가장 많이 맞는 하나만 고르세요.',
+      '',
+      '[기존 카테고리]',
+      categoryBrief(),
+      '',
+      '[확인 질문]',
+      '- clarificationQuestion: 메모가 너무 짧거나 함축적이어서 의도가 갈릴 수 있을 때, 사용자에게 던질 짧은 질문 1개(40자 이내).',
+      '- 예: "이 메모는 회의에서 내린 결정인가요, 아니면 제가 할 일 목록인가요?"',
+      '- 메모만으로 의도가 충분히 분명하면 빈 문자열 ""로 두세요.',
+      '',
+      '[주제명(사용자 지정)] ' + (title || '(없음 — 메모에서 정할 것)'),
+      '',
+      '[새 메모]',
+      String(memo || '').slice(0, 20000)
+    ].join('\n');
+  }
+
+  function normalizeInterpretation(raw, memo, fallbackTitle) {
+    if (!raw || typeof raw !== 'object') throw new Error('AI 해석을 이해하지 못했어요. 다시 시도해 주세요.');
+    var d = { categoryMode: 'new', categoryId: '', title: '', understoodSummary: '', clarificationQuestion: '' };
+    var cid = String(raw.categoryId || '').trim();
+    if (String(raw.categoryMode || '').toLowerCase() === 'existing' && cid && deckById(cid)) {
+      d.categoryMode = 'existing';
+      d.categoryId = cid;
+    }
+    d.title = String(raw.title || '').trim().slice(0, 60);
+    d.understoodSummary = String(raw.understoodSummary || raw.understood_summary || raw.summary || '').trim().slice(0, 800);
+    d.clarificationQuestion = String(raw.clarificationQuestion || raw.clarification_question || '').trim().slice(0, 200);
+    if (!d.understoodSummary) throw new Error('AI가 메모 해석을 만들지 못했어요. 다시 시도해 주세요.');
+    if (d.categoryMode === 'existing') d.title = deckById(d.categoryId).title;
+    if (!d.title) {
+      d.title = (fallbackTitle || memo.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0] || '새 카테고리').slice(0, 40);
+    }
+    return d;
+  }
+
+  function buildPrompt(memo, title, confirmed) {
     return [
       '당신은 병원 경영 실무 학습 앱의 정리 도우미입니다. 사용자가 방금 넣은 자료를 "내 지식 노트"로 정리해, 이미 쌓아 둔 카테고리 중 알맞은 곳에 넣거나 새 카테고리를 만듭니다.',
       '',
@@ -1464,10 +1594,23 @@
       '- 아래 [기존 카테고리] 중 이 자료를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
       '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
       '- 자료 일부만 기존 카테고리와 맞으면, 가장 많이 맞는 하나만 고르세요.',
+      (confirmed && confirmed.categoryMode === 'existing' && confirmed.categoryId && deckById(confirmed.categoryId)
+        ? '- 사용자가 이 자료를 「' + deckById(confirmed.categoryId).title + '」(id: ' + confirmed.categoryId + ')에 넣기로 이미 확인했습니다. 반드시 categoryMode="existing", categoryId="' + confirmed.categoryId + '"로 답하세요.'
+        : ''),
+      (confirmed && confirmed.categoryMode === 'new'
+        ? '- 사용자가 새 카테고리로 만들기로 이미 확인했습니다. 반드시 categoryMode="new", title="' + String(confirmed.categoryTitle || title || '').slice(0, 60) + '"로 답하세요.'
+        : ''),
       '',
       '[기존 카테고리]',
       categoryBrief(),
       '',
+      (confirmed && confirmed.summary
+        ? '[사용자가 확인한 이해 — 이 해석을 기준으로 정리하세요]\n' +
+          confirmed.summary + '\n' +
+          '- 위 내용은 사용자가 AI 해석을 검토·수정해 확인한 것입니다. 노트·카드·퀴즈는 원문과 이 확인된 이해에 함께 맞아야 합니다.\n' +
+          '- 원문과 확인된 이해 어디에도 없는 새로운 사실·수치·사례는 넣지 마세요.\n' +
+          '- 요약(summary)과 메모 제목(memoTitle)도 확인된 이해를 반영하세요.\n'
+        : ''),
       '[만들 것]',
       '- memoTitle: 이번에 넣는 자료를 한 줄로 부르는 이름 (20자 이내)',
       '- summary: 이 자료의 핵심을 2~3문장으로. 원문 표현을 살릴 것',
@@ -1660,9 +1803,19 @@
     return parseJsonLoose(text);
   }
 
-  async function generateFromMemo(memo, title) {
-    var raw = await callGemini(buildPrompt(memo, title), GEN_SCHEMA, 0.35);
-    return normalizeGenerated(raw, memo, title);
+  async function interpretMemo(memo, title) {
+    var raw = await callGemini(buildInterpretPrompt(memo, title), INTERPRET_SCHEMA, 0.25);
+    return normalizeInterpretation(raw, memo, title);
+  }
+
+  async function generateFromMemo(memo, title, confirmed) {
+    var raw = await callGemini(buildPrompt(memo, title, confirmed), GEN_SCHEMA, 0.35);
+    var d = normalizeGenerated(raw, memo, title);
+    if (confirmed && confirmed.summary) {
+      d.understood = String(confirmed.summary).slice(0, 800);
+      if (!d.summary) d.summary = d.understood.slice(0, 400);
+    }
+    return d;
   }
 
   async function generateVariants(scopeDeckId) {
@@ -1742,6 +1895,7 @@
       id: memoId,
       title: String(d.memoTitle || '').trim().slice(0, 60) || ('메모 ' + (created.memos.length + 1)),
       summary: String(d.summary || '').trim().slice(0, 400),
+      understood: String(d.understood || '').trim().slice(0, 800),
       text: String(a.text || '').trim().slice(0, 40000),
       addedAt: now
     });
@@ -2007,6 +2161,7 @@
         ui.add.mode = el.getAttribute('data-mode');
         ui.add.stage = 'form';
         ui.add.error = '';
+        ui.add.interp = null;
         render();
         break;
       case 'pick-file': {
@@ -2014,9 +2169,19 @@
         if (fi) fi.click();
         break;
       }
-      case 'extract': runExtract(); break;
+      case 'extract': runInterpret(); break;
+      case 'confirm-go': runGenerate(); break;
+      case 'interp-back':
+        ui.add.stage = 'form';
+        ui.add.step = 0;
+        ui.add.error = '';
+        ui.add.interp = null;
+        render();
+        screenEl.scrollTop = 0;
+        break;
       case 'restart-gen':
         ui.add.stage = 'form'; ui.add.draft = null; ui.add.error = '';
+        ui.add.interp = null;
         render();
         break;
       case 'save-preview': saveDraft(); break;
@@ -2131,6 +2296,11 @@
     if (!el || !el.getAttribute) return;
 
     var bind = el.getAttribute('data-bind');
+    if (!bind) {
+      var ib = el.getAttribute('data-i');
+      if (ib === 'summary') { ui.add.interpText = el.value; syncConfirmCta(); return; }
+      if (ib === 'newTitle') { ui.add.interpNewTitle = el.value; syncConfirmCta(); return; }
+    }
     if (bind) {
       if (bind === 'apiKey') return;        // 저장 버튼으로만 반영
       if (bind === 'model') { settings.model = el.value; persistSettings(); return; }
@@ -2192,6 +2362,10 @@
       ui.add.targetSel = el.value;
       render();
     }
+    if (el.id === 'interpCat') {
+      ui.add.interpCat = el.value;
+      render();
+    }
     if (el.getAttribute && el.getAttribute('data-bind') === 'model') {
       settings.model = el.value; persistSettings();
     }
@@ -2212,32 +2386,96 @@
     }
   });
 
-  /* 자료 생성 실행 */
-  function runExtract() {
+  /* 자료 해석 실행 (1단계) */
+  function runInterpret() {
     var a = ui.add;
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
     if (a.text.trim().length < 30) { toast('자료를 30자 이상 입력해 주세요.', true); return; }
+    a.stage = 'interpreting'; a.step = 0; a.error = ''; a.interp = null; a.draft = null;
+    render();
+    screenEl.scrollTop = 0;
+    var timers = [];
+    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 1; render(); } }, 1200));
+    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 2; render(); } }, 2800));
+
+    interpretMemo(a.text.trim(), a.title.trim()).then(function (interp) {
+      timers.forEach(clearTimeout);
+      a.interp = interp;
+      a.interpText = interp.understoodSummary;
+      a.interpCat = '__auto';
+      a.interpNewTitle = interp.categoryMode === 'new' ? interp.title : '';
+      a.stage = 'confirm';
+      a.error = '';
+      render();
+      screenEl.scrollTop = 0;
+      toast('AI 해석을 확인해 주세요. 고친 내용으로 문제를 만듭니다.');
+    }).catch(function (err) {
+      timers.forEach(clearTimeout);
+      a.stage = 'form';
+      a.error = err && err.message ? err.message : '해석에 실패했어요.';
+      render();
+      toast(a.error, true);
+    });
+  }
+
+  /* 2단계: 확인·수정한 내용으로 노트·카드·퀴즈 생성 */
+  function runGenerate() {
+    var a = ui.add, d = a.interp;
+    if (!d) { return; }
+    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
+    var summary = String(a.interpText || '').trim();
+    if (summary.length < 5) { toast('AI가 이해한 내용을 확인해 주세요.', true); return; }
+    var sel = a.interpCat || '__auto';
+    var newTitle = String(a.interpNewTitle || '').trim();
+    if (sel === '__new' && !newTitle) { toast('새 카테고리 이름을 입력해 주세요.', true); return; }
+    if (sel !== '__auto' && sel !== '__new' && !deckById(sel)) sel = '__auto';
+
+    var confirmed = {
+      summary: summary,
+      categoryMode: sel === '__auto' ? 'auto' : (sel === '__new' ? 'new' : 'existing'),
+      categoryId: sel !== '__auto' && sel !== '__new' ? sel : '',
+      categoryTitle: sel === '__new' ? newTitle.slice(0, 60) : ''
+    };
+
+    a.targetSel = sel === '__auto' ? '__auto' : (sel === '__new' ? '__new' : sel);
     a.stage = 'loading'; a.step = 0; a.error = '';
     render();
+    screenEl.scrollTop = 0;
     var timers = [];
     timers.push(setTimeout(function () { if (a.stage === 'loading') { a.step = 1; render(); } }, 1400));
     timers.push(setTimeout(function () { if (a.stage === 'loading') { a.step = 2; render(); } }, 3400));
 
-    generateFromMemo(a.text.trim(), a.title.trim()).then(function (draft) {
+    generateFromMemo(a.text.trim(), a.title.trim(), confirmed).then(function (draft) {
       timers.forEach(clearTimeout);
+      if (confirmed.categoryMode === 'new') draft.title = confirmed.categoryTitle || draft.title;
+      if (confirmed.categoryMode === 'existing' && !draft.categoryId) {
+        draft.categoryMode = 'existing';
+        draft.categoryId = confirmed.categoryId;
+        draft.title = deckById(confirmed.categoryId).title;
+      }
       a.draft = draft;
-      a.targetSel = '__auto';
       a.stage = 'preview';
       a.error = '';
       render();
+      screenEl.scrollTop = 0;
       toast('AI가 ' + (draft.notes.length + draft.cards.length + draft.quizzes.length) + '개 항목을 만들었어요. 확인 후 저장하세요.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
-      a.stage = 'form';
+      a.stage = 'confirm';
       a.error = err && err.message ? err.message : '생성에 실패했어요.';
       render();
       toast(a.error, true);
     });
+  }
+
+  /* 확인 화면 CTA 활성 상태만 갱신 (입력 중 다시 그리지 않음) */
+  function syncConfirmCta() {
+    var btn = document.querySelector('[data-act="confirm-go"]');
+    if (!btn) return;
+    var a = ui.add;
+    var sel = a.interpCat || '__auto';
+    var ok = String(a.interpText || '').trim().length >= 5 && (sel !== '__new' || String(a.interpNewTitle || '').trim().length > 0);
+    btn.disabled = !ok;
   }
 
   /* 새 각도로 출제 실행 */
@@ -2334,6 +2572,9 @@
         todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model,
         memos: memos, quizzes: quizzes, variants: variants,
         addStage: ui.add.stage, targetSel: ui.add.targetSel,
+        hasInterp: !!ui.add.interp, interpText: ui.add.interpText || '',
+        interpCat: ui.add.interpCat || '',
+        interpQuestion: ui.add.interp ? (ui.add.interp.clarificationQuestion || '') : '',
         session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null
       };
     },

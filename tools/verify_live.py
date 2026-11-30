@@ -5,11 +5,12 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v1.2.0)
+검증 범위 (v1.3.0)
 - 앱 이름/매니페스트/서비스 워커 캐시 버전
 - 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
-- 메모 → AI 정리 → (기존 카테고리 추천/새 카테고리) 미리보기 → 누적 저장
+- 메모 → 1단계 AI 해석(카테고리 추천·풀어 쓴 이해·확인 질문) → 사용자 수정 → 2단계 노트·카드·퀴즈 생성 → 미리보기 → 누적 저장
 - 엄격한 그라운딩 프롬프트·responseSchema(sourceQuote) 전송 확인
+- 확인 단계에서 카테고리를 직접 바꾸는 흐름(새 카테고리로 강제)
 - 축적 메모·노트·카드·퀴즈 열람/수정/삭제
 - 수정 내용이 '새 각도로 출제' 프롬프트에 반영되는지
 - 다유형 변형 출제(OX·4지선다·빈칸·시나리오) 세션 및 내 메모 근거 표시
@@ -49,6 +50,47 @@ MEMO_2 = (
 )
 EDIT_LINE = '수정된문장: 삭감률 목표는 1.5%이고 이번 달은 2.1%다.'
 EDIT_NOTE_TITLE = '수정된 노트 제목'
+CAT2 = '병동 간호 인력 운영'
+
+MEMO_3 = (
+    '세 번째 메모 — 병동 간호 인력\n\n'
+    '1. 야간 간호 인력 부족으로 2병동이 3주째 초과근무를 하고 있다.\n'
+    '2. 이직률은 올해 18%로 전년 12%보다 올랐고, 신규 간호사 6개월 내 퇴사가 5명이다.\n'
+    '3. 다음 달부터 야간 전담 간호사 2명을 충원하고, 근무표는 2주 단위로 미리 공개할 예정.'
+)
+
+INTERP_NEW = {
+    'categoryMode': 'new',
+    'categoryId': '',
+    'title': CAT1,
+    'understoodSummary': (
+        '11월 4주 운영회의 점검 메모로 이해했습니다. 외래 건수는 전월보다 늘었지만 비급여 매출은 줄었고, '
+        '청구 삭감률 2.1%와 병상 가동률 78%가 목표에 못 미쳤다는 내용입니다. '
+        '다음 주에는 삭감 상위 항목 원인 분석, 퇴원 프로세스 개선안, 비급여 가격 재점검을 하려는 것으로 봤습니다. '
+        '[확인 필요: 내년 예산이 확정안인지 가안인지]'
+    ),
+    'clarificationQuestion': '이 메모는 회의 공유용 정리인가요, 아니면 내가 실행할 과제 목록인가요?'
+}
+
+INTERP_EXISTING = {
+    'categoryMode': 'existing',
+    'categoryId': '__CATEGORY_ID__',
+    'title': '',
+    'understoodSummary': (
+        '12월 첫 주 운영 점검 메모로 보입니다. 재활치료 삭감률이 2.1%에서 3.4%로 올랐고, '
+        '병상 가동률은 78%에서 81%로 소폭 개선됐다는 내용입니다. 다음 주에는 재활치료 기록 서식 표준화와 '
+        '퇴원 예정 환자 사전 점검을 하려는 것으로 이해했습니다.'
+    ),
+    'clarificationQuestion': ''
+}
+
+INTERP_OVERRIDE = dict(INTERP_EXISTING)
+INTERP_OVERRIDE['understoodSummary'] = (
+    '야간 간호 인력 부족과 이직률 상승을 정리한 메모로 보입니다. 2병동 야간 초과근무가 3주째 이어지고, '
+    '이직률은 12%에서 18%로 올랐으며 신규 간호사 5명이 6개월 안에 그만뒀습니다. 다음 달부터 야간 전담 2명 충원과 '
+    '2주 단위 근무표 공개를 하려는 것으로 이해했습니다.'
+)
+CONFIRM_EXTRA = '추가 확인: 회의 공유용 정리이자 내가 실행할 과제 목록이고, 삭감 대응은 이번 주까지 정리한다.'
 
 GEN_NEW = {
     'categoryMode': 'new',
@@ -173,6 +215,21 @@ def prompt_of(body):
     return prompt, payload.get('generationConfig', {})
 
 
+def interpret_response(prompt):
+    if '세 번째 메모' in prompt:
+        resp = json.loads(json.dumps(INTERP_OVERRIDE))
+    elif '두 번째 메모' in prompt:
+        resp = json.loads(json.dumps(INTERP_EXISTING))
+        m = re.search(r'id: (deck-[A-Za-z0-9_\-]+)', prompt)
+        resp['categoryId'] = m.group(1) if m else category_id['value']
+        return resp
+    else:
+        return json.loads(json.dumps(INTERP_NEW))
+    m = re.search(r'id: (deck-[A-Za-z0-9_\-]+)', prompt)
+    resp['categoryId'] = m.group(1) if m else category_id['value']
+    return resp
+
+
 def gen_response(prompt):
     if '두 번째 메모' in prompt:
         resp = json.loads(json.dumps(GEN_EXISTING))
@@ -221,7 +278,9 @@ def main():
                 prompt, cfg = prompt_of(req.post_data)
                 captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
                 body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
-                    variant_response(prompt) if '[내 지식 노트]' in prompt else gen_response(prompt),
+                    variant_response(prompt) if '[내 지식 노트]' in prompt else
+                    interpret_response(prompt) if '[해석 규칙' in prompt else
+                    gen_response(prompt),
                     ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
                 route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
             else:
@@ -250,7 +309,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 1.2.0', '1.2.0' in pg.inner_text('.screen'))
+        check('버전 표시 1.3.0', '1.3.0' in pg.inner_text('.screen'))
         check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
@@ -272,6 +331,41 @@ def main():
         pg.wait_for_timeout(150)
         check('AI 생성 버튼 활성', pg.is_enabled('[data-act="extract"]'))
         pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+
+        # ---------- 3a. 1단계: AI 해석 확인 화면 ----------
+        st = state(pg)
+        check('해석 후 1단계 확인 화면', st and st['addStage'] == 'confirm', st and st['addStage'])
+        check('1단계 안내 문구', 'AI가 이렇게 이해했어요' in pg.inner_text('.screen'))
+        check('단계 표시(의도 확인)', pg.locator('.flow .fs.on').count() == 1 and '의도 확인' in pg.inner_text('.flow'))
+        check('AI 해석 본문 노출', '11월 4주 운영회의 점검 메모' in pg.eval_on_selector('#interpSummary', 'el => el.value'), pg.eval_on_selector('#interpSummary', 'el => el.value')[:80])
+        check('불확실 표시([확인 필요])', '[확인 필요:' in pg.eval_on_selector('#interpSummary', 'el => el.value'))
+        check('AI 확인 질문 노출', pg.locator('.clarify').count() == 1 and '회의 공유용' in pg.inner_text('.clarify'))
+        check('추천 카테고리 선택 UI', pg.locator('#interpCat').count() == 1)
+        check('새 카테고리 추천 표시', '새 카테고리로 만들기' in pg.eval_on_selector('#interpCat', 'el => el.options[el.selectedIndex].textContent'))
+        check('해석 내용 직접 수정 가능', pg.eval_on_selector('#interpSummary', 'el => !el.disabled && !el.readOnly'))
+        check('원문 메모 대조 가능', pg.locator('details.orig').count() == 1 and '11월 4주 주간 운영회의 메모' in pg.eval_on_selector('details.orig pre', 'el => el.textContent'))
+
+        iprompt = captured[-1]['prompt']
+        ischema = captured[-1]['schema'] or {}
+        ischema_props = ischema.get('properties', {})
+        check('해석 프롬프트: 지어내기 금지', '[해석 규칙' in iprompt and '지어내지' in iprompt)
+        check('해석 프롬프트: 확인 필요 표시 지시', '[확인 필요:' in iprompt)
+        check('해석 프롬프트: 기존 카테고리 목록 포함', '[기존 카테고리]' in iprompt)
+        check('해석 프롬프트: 원문 포함', '11월 4주 주간 운영회의 메모' in iprompt and '삭감률이 2.1%' in iprompt)
+        check('해석 프롬프트: 문제 생성 금지', '문제·노트를 만들지 말고' in iprompt)
+        check('해석 스키마: understoodSummary/clarificationQuestion 필수',
+              set(ischema_props.keys()) == {'categoryMode', 'categoryId', 'title', 'understoodSummary', 'clarificationQuestion'}
+              and ischema.get('required') and 'understoodSummary' in ischema['required'] and 'clarificationQuestion' in ischema['required'],
+              list(ischema_props.keys()))
+        check('해석 스키마: 카드·퀴즈 없음', 'notes' not in ischema_props and 'cards' not in ischema_props and 'quizzes' not in ischema_props)
+        pg.screenshot(path=os.path.join(OUT_DIR, 'live_confirm.png'))
+
+        # 사용자가 해석을 보충해 수정 → 확정
+        pg.fill('#interpSummary', INTERP_NEW['understoodSummary'] + '\n' + CONFIRM_EXTRA)
+        pg.wait_for_timeout(120)
+        check('수정 후 문제 만들기 활성', pg.is_enabled('[data-act="confirm-go"]'))
+        pg.click('[data-act="confirm-go"]')
         pg.wait_for_selector('.preview', timeout=15000)
         check('미리보기 생성', pg.locator('.preview').count() == 1)
         check('미리보기 3개 그룹', pg.locator('.prev-group').count() == 3, pg.locator('.prev-group').count())
@@ -282,6 +376,8 @@ def main():
 
         prompt = captured[-1]['prompt']
         schema = captured[-1]['schema'] or {}
+        check('프롬프트: 사용자가 확인한 이해 포함', '[사용자가 확인한 이해' in prompt and CONFIRM_EXTRA in prompt)
+        check('프롬프트: 확인된 이해 기준 정리 지시', '사용자가 AI 해석을 검토·수정해 확인한 것' in prompt)
         check('프롬프트: 엄격한 근거 제한', '원문에 없는 외부 지식' in prompt and '추측' in prompt)
         check('프롬프트: sourceQuote 규칙', 'sourceQuote' in prompt and '글자 그대로' in prompt)
         check('프롬프트: 기존 카테고리 목록 포함', '[기존 카테고리]' in prompt)
@@ -312,6 +408,21 @@ def main():
         pg.fill('#addText', MEMO_2)
         pg.wait_for_timeout(120)
         pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+        check('해석 카테고리 추천(기존)', '「' + CAT1 + '」에 넣기' in pg.eval_on_selector('#interpCat', 'el => el.options[el.selectedIndex].textContent'),
+              pg.eval_on_selector('#interpCat', 'el => el.options[el.selectedIndex].textContent'))
+        st = state(pg)
+        check('해석 프롬프트에 기존 카테고리 정보', category_id['value'] in captured[-1]['prompt'] and CAT1 in captured[-1]['prompt'])
+        check('명확한 메모는 확인 질문 없음', pg.locator('.clarify').count() == 0 and st['interpQuestion'] == '', st['interpQuestion'])
+
+        # '다시 입력' → 폼으로 돌아가고 원문 유지
+        pg.click('[data-act="interp-back"]')
+        pg.wait_for_timeout(250)
+        check('다시 입력 → 폼 복귀', state(pg)['addStage'] == 'form')
+        check('다시 입력 → 원문 유지', '두 번째 메모' in pg.eval_on_selector('#addText', 'el => el.value'))
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+        pg.click('[data-act="confirm-go"]')
         pg.wait_for_selector('.preview', timeout=15000)
         sel_text = pg.eval_on_selector('#targetSel', 'el => el.options[el.selectedIndex].textContent')
         check('기존 카테고리 추천 표시', CAT1 in sel_text, sel_text)
@@ -329,6 +440,7 @@ def main():
         pg.wait_for_timeout(200)
         check('메모 탭: 원문 2건', pg.locator('.memo-card').count() == 2, pg.locator('.memo-card').count())
         check('메모 탭: 원문 내용 표시', '재활치료 삭감률은 3.4%' in pg.inner_text('.screen'))
+        check('메모 탭: 확인한 AI 해석 저장', '내가 확인한 AI 해석' in pg.inner_text('.screen') and CONFIRM_EXTRA in pg.inner_text('.screen'))
         pg.locator('[data-act="edit"][data-kind="memo"]').first.click()
         pg.wait_for_timeout(250)
         check('메모 편집 모달', pg.locator('.dialog').count() == 1)
@@ -492,6 +604,29 @@ def main():
         check('가져오기 완료', '복원했어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
         check('복원 후 카테고리 유지', state(pg)['decks'] == 1)
 
+        # ---------- 8b. 확인 단계에서 카테고리를 직접 바꿔 저장 ----------
+        pg.click('.tab[data-view="add"]')
+        pg.wait_for_timeout(300)
+        pg.fill('#addText', MEMO_3)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="extract"]')
+        pg.wait_for_selector('.confirm-head', timeout=15000)
+        check('해석 화면 진입(3번째 메모)', state(pg)['addStage'] == 'confirm')
+        pg.select_option('#interpCat', '__new')
+        pg.wait_for_timeout(250)
+        check('직접 새 카테고리 선택 → 이름 입력칸', pg.locator('#interpNewTitle').count() == 1)
+        pg.fill('#interpNewTitle', CAT2)
+        pg.wait_for_timeout(120)
+        pg.click('[data-act="confirm-go"]')
+        pg.wait_for_selector('.preview', timeout=15000)
+        pin_prompt = captured[-1]['prompt']
+        check('확정한 새 카테고리 프롬프트 반영', 'categoryMode="new"' in pin_prompt and 'title="' + CAT2 + '"' in pin_prompt, pin_prompt[-400:])
+        check('새 카테고리 이름 미리 채움', pg.eval_on_selector('#prevTitle', 'el => el.value') == CAT2, pg.eval_on_selector('#prevTitle', 'el => el.value'))
+        pg.click('[data-act="save-preview"]')
+        pg.wait_for_timeout(600)
+        check('사용자가 고른 새 카테고리로 저장', state(pg)['decks'] == 2, state(pg)['decks'])
+        check('새 카테고리 제목', pg.inner_text('h1') == CAT2, pg.inner_text('h1'))
+
         # ---------- 9. PWA ----------
         manifest_status = pg.evaluate("fetch('./manifest.webmanifest').then(r => r.status)")
         check('manifest 200', manifest_status == 200, manifest_status)
@@ -499,7 +634,8 @@ def main():
         check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
         check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
         sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
-        check('서비스 워커 캐시 버전 갱신', 'hms-v1.2.0' in sw_text)
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.3.0' in sw_text)
+        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.3.0', pg.evaluate('window.HMS.version'))
         check('샘플 스크립트 제거', 'samples.js' not in sw_text)
         try:
             urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
@@ -518,7 +654,7 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시 v1.2.0', any('hms-v1.2.0' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.3.0', any('hms-v1.3.0' in c for c in caches), caches)
 
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
