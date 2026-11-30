@@ -5,8 +5,9 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v1.5.1)
+검증 범위 (v1.5.2)
 - 앱 이름/매니페스트/서비스 워커 캐시 버전
+- Gemini 모델 자동 탐색·폴백: 키에 없는 모델을 골랐을 때 404 → v1beta/models 조회(generateContent 지원 모델만) → flash 계열 우선 자동 재시도 → 설정 모델 자동 갱신·토스트, 설정의 '사용 가능한 모델 불러오기' 및 연결 테스트의 모델 목록 반영
 - 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
 - 보안 4종: PIN 잠금(해시 저장·새로고침 잠금·오답 거부·즉시 잠금·변경/해제), 암호화 백업(PBKDF2+AES-GCM·비번 오류 거부·평문 호환),
   외부 전송 차단 모드(Gemini 요청 0건·직접 만들기/바로 저장/로컬 학습 정상), 민감정보 마스킹(병원명·담당자·전화·이메일·사업자번호·본문)
@@ -28,6 +29,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from playwright.sync_api import sync_playwright
@@ -35,6 +37,7 @@ from playwright.sync_api import sync_playwright
 BASE_URL = sys.argv[1] if len(sys.argv) > 1 else 'https://ceoworks-24.github.io/hospital-management-study/'
 OUT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_KEY = 'AIzaSyTESTKEY_for_ui_verification_000000'
+STALE_MODEL = 'gemini-1.0-legacy-test'   # 키에 존재하지 않는 모델(404 자동 폴백 검증용)
 CAT1 = '12월 운영회의 손익 점검'
 
 MEMO_1 = (
@@ -326,6 +329,144 @@ def handle_gemini(route):
         route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
     else:
         route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
+
+
+def run_model_fallback_section(browser):
+    """v1.5.2 — 키에 없는 모델 선택 시 models.list 조회 → 자동 폴백 → 정상 성공."""
+    hits = {'gen': [], 'list': 0, 'probe': []}
+
+    def handle_fb(route):
+        req = route.request
+        headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
+        url = req.url
+        if req.method == 'OPTIONS':
+            route.fulfill(status=204, headers=headers)
+            return
+        if 'generateContent' in url:
+            m = re.search(r'/models/([^:?]+):generateContent', url)
+            model = urllib.parse.unquote(m.group(1)) if m else ''
+            hits['gen'].append(model)
+            if model == STALE_MODEL:
+                body = {'error': {'code': 404, 'status': 'NOT_FOUND', 'message':
+                        'models/%s is not found for API version v1beta, or is not supported for generateContent. '
+                        'Call ListModels to see the list of available models and their supported methods.' % model}}
+                route.fulfill(status=404, headers=headers, body=json.dumps(body))
+                return
+            prompt, cfg = prompt_of(req.post_data)
+            captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
+            body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
+                interpret_response(prompt) if '[해석 규칙' in prompt else gen_response(prompt),
+                ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
+            route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
+            return
+        if re.search(r'/v1beta/models(\?|$)', url):
+            hits['list'] += 1
+            models = [
+                {'name': 'models/gemini-embedding-001', 'supportedGenerationMethods': ['embedContent', 'countTextTokens']},
+                {'name': 'models/imagen-3.0-generate-002', 'supportedGenerationMethods': ['predict']},
+                {'name': 'models/gemini-2.5-pro', 'supportedGenerationMethods': ['generateContent', 'countTokens']},
+                {'name': 'models/gemini-2.5-flash-lite', 'supportedGenerationMethods': ['generateContent']},
+                {'name': 'models/gemini-2.5-flash', 'supportedGenerationMethods': ['generateContent']},
+                {'name': 'models/gemini-2.0-flash', 'supportedGenerationMethods': ['generateContent']},
+            ]
+            route.fulfill(status=200, headers=headers, body=json.dumps({'models': models}))
+            return
+        m = re.search(r'/models/([^:?]+)\?', url)
+        model = urllib.parse.unquote(m.group(1)) if m else ''
+        hits['probe'].append(model)
+        if model == STALE_MODEL:
+            body = {'error': {'code': 404, 'status': 'NOT_FOUND', 'message': 'models/%s is not found for API version v1beta' % model}}
+            route.fulfill(status=404, headers=headers, body=json.dumps(body))
+            return
+        route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/' + model, 'displayName': 'Gemini Test ' + model}))
+
+    c4 = browser.new_context(
+        viewport={'width': 390, 'height': 844}, device_scale_factor=2,
+        is_mobile=True, has_touch=True, locale='ko-KR', timezone_id='Asia/Seoul',
+    )
+    p4 = c4.new_page()
+    errors = []
+    p4.on('pageerror', lambda e: errors.append(str(e)))
+    p4.route('**/generativelanguage.googleapis.com/**', handle_fb)
+    p4.goto(BASE_URL, wait_until='networkidle', timeout=60000)
+    p4.evaluate('''(v) => {
+        localStorage.clear();
+        localStorage.setItem('hms.gemini.key', '%s');
+        localStorage.setItem('hms.settings.v1', JSON.stringify({ model: v, offlineOnly: false, privacyMask: false }));
+        localStorage.removeItem('hms.db.v1');
+    }''' % TEST_KEY, STALE_MODEL)
+    p4.reload(wait_until='networkidle')
+    p4.wait_for_timeout(600)
+    s4 = state(p4)
+    check('폴백: 키에 없는 모델이 설정에 남아 있음', s4 and s4['model'] == STALE_MODEL, s4 and s4['model'])
+
+    # 설정 화면 — 기본 후보 병합 + '사용 가능한 모델 불러오기' 버튼
+    p4.click('[data-act="nav"][data-view="settings"]')
+    p4.wait_for_timeout(300)
+    options = p4.eval_on_selector_all('select[data-bind="model"] option', 'els => els.map(e => e.value)')
+    check('모델 선택: 기본 후보 병합(gemini-2.5-pro 포함)', 'gemini-2.5-flash' in options and 'gemini-2.5-pro' in options, options)
+    check('모델 선택: 현재(없는) 모델 유지 표시', STALE_MODEL in options and p4.eval_on_selector('select[data-bind="model"]', 'el => el.value') == STALE_MODEL)
+    check('모델 선택: 사용 가능한 모델 불러오기 버튼', p4.locator('[data-act="fetch-models"]').count() == 1)
+
+    # AI 호출 → 404 → models.list → 자동 재시도
+    p4.click('[data-act="nav-home"]')
+    p4.wait_for_timeout(250)
+    p4.click('.tab[data-view="add"]')
+    p4.wait_for_timeout(250)
+    p4.fill('#addText', MEMO_1)
+    p4.wait_for_timeout(120)
+    p4.click('[data-act="extract"]')
+    p4.wait_for_selector('.confirm-head', timeout=20000)
+    check('폴백: 첫 호출은 설정된(없는) 모델 사용', hits['gen'] and hits['gen'][0] == STALE_MODEL, hits['gen'])
+    check('폴백: models.list 1회 이상 조회', hits['list'] >= 1, hits['list'])
+    check('폴백: flash 최신 모델로 자동 재시도', hits['gen'][1:2] == ['gemini-2.5-flash'], hits['gen'])
+    s4 = state(p4)
+    check('폴백: 성공한 모델로 설정 자동 갱신', s4 and s4['model'] == 'gemini-2.5-flash', s4 and s4['model'])
+    saved_model = p4.evaluate("JSON.parse(localStorage.getItem('hms.settings.v1')).model")
+    check('폴백: localStorage에도 반영', saved_model == 'gemini-2.5-flash', saved_model)
+    check('폴백: 재시도 후 정상 흐름 계속(1단계 확인 화면)', s4 and s4['addStage'] == 'confirm', s4 and s4['addStage'])
+    p4.wait_for_timeout(3400)   # 앱의 다른 안내 토스트 뒤에 뜨는 자동 연결 안내 확인
+    last_toast = p4.evaluate('window.HMS.getState().lastToast')
+    check('폴백: 지원 모델 자동 연결 토스트', '지원되는 모델(gemini-2.5-flash)로 자동 연결했어요' in last_toast, last_toast)
+    check('폴백: 설정 화면용 자동 연결 안내 저장', '자동으로 연결해 두었어요' in p4.evaluate('window.HMS.getState().modelNotice'), p4.evaluate('window.HMS.getState().modelNotice'))
+    check('폴백: 확인된 모델 목록 저장(임베딩·이미지 제외)',
+          s4 and s4['models'] == ['gemini-2.5-pro', 'gemini-2.5-flash-lite', 'gemini-2.5-flash', 'gemini-2.0-flash'],
+          s4 and s4['models'])
+
+    # 설정의 '사용 가능한 모델 불러오기' 버튼
+    p4.click('.tab[data-view="home"]')
+    p4.wait_for_timeout(250)
+    p4.click('[data-act="nav"][data-view="settings"]')
+    p4.wait_for_timeout(300)
+    p4.click('[data-act="fetch-models"]')
+    p4.wait_for_timeout(900)
+    note = p4.inner_text('#modelNote')
+    check('모델 불러오기: 확인된 모델 개수 안내', '확인된 모델 4개' in note, note)
+    opt_sel = p4.eval_on_selector('select[data-bind="model"]', 'el => el.value')
+    check('모델 불러오기: 선택 모델 유지', opt_sel == 'gemini-2.5-flash', opt_sel)
+    opt_texts = p4.eval_on_selector_all('select[data-bind="model"] option', 'els => els.map(e => e.textContent)')
+    check('모델 불러오기: 확인된 모델 표시', any('gemini-2.5-flash (권장)' in t for t in opt_texts), opt_texts)
+    check('모델 불러오기: 확인된 목록에 임베딩·이미지 모델 없음',
+          not any('embedding' in t or 'imagen' in t for t in opt_texts), opt_texts)
+    check('모델 불러오기: 토스트 안내', '모델 4개를 불러왔어요' in p4.evaluate('window.HMS.getState().lastToast'), p4.evaluate('window.HMS.getState().lastToast'))
+
+    # 연결 테스트도 없는 모델이면 자동으로 동작하는 모델로 바꿔 안내
+    p4.evaluate('''() => {
+        const s = JSON.parse(localStorage.getItem('hms.settings.v1') || '{}');
+        s.model = '%s'; localStorage.setItem('hms.settings.v1', JSON.stringify(s));
+    }''' % STALE_MODEL)
+    p4.reload(wait_until='networkidle')
+    p4.wait_for_timeout(500)
+    p4.click('[data-act="nav"][data-view="settings"]')
+    p4.wait_for_timeout(300)
+    p4.click('[data-act="test-key"]')
+    p4.wait_for_timeout(1000)
+    check('연결 테스트: 없는 모델 대신 동작하는 모델로 확인', 'gemini-2.5-flash' in hits['probe'], hits['probe'])
+    check('연결 테스트: 자동 연결 토스트', '지원되는 모델(gemini-2.5-flash)로 자동 연결했어요' in p4.evaluate('window.HMS.getState().lastToast'), p4.evaluate('window.HMS.getState().lastToast'))
+    s4 = state(p4)
+    check('연결 테스트: 모델 자동 갱신', s4 and s4['model'] == 'gemini-2.5-flash', s4 and s4['model'])
+    check('폴백: 페이지 예외 0건', len(errors) == 0, errors[:3])
+    c4.close()
 
 
 def run_security_section(browser):
@@ -744,7 +885,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 1.5.1', '1.5.1' in pg.inner_text('.screen'))
+        check('버전 표시 1.5.2', '1.5.2' in pg.inner_text('.screen'))
         check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
@@ -1358,8 +1499,8 @@ def main():
         check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
         check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
         sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
-        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.1' in sw_text)
-        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.1', pg.evaluate('window.HMS.version'))
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.2' in sw_text)
+        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.2', pg.evaluate('window.HMS.version'))
         check('샘플 스크립트 제거', 'samples.js' not in sw_text)
         try:
             urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
@@ -1378,7 +1519,7 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시 v1.5.1', any('hms-v1.5.1' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.5.2', any('hms-v1.5.2' in c for c in caches), caches)
 
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
@@ -1459,6 +1600,8 @@ def main():
 
         if os.environ.get('HMS_SKIP_SEC') != '1':
             run_security_section(browser)
+        if os.environ.get('HMS_SKIP_MODEL') != '1':
+            run_model_fallback_section(browser)
 
         browser.close()
 
@@ -1466,7 +1609,13 @@ def main():
 
 
 if __name__ == '__main__':
-    # HMS_SEC_ONLY=1 이면 보안 파트만 실행합니다(전체 실행이 한 번에 끝나지 않는 환경용).
+    # HMS_SEC_ONLY=1 이면 보안 파트만, HMS_MODEL_ONLY=1 이면 모델 폴백 파트만 실행합니다.
+    if os.environ.get('HMS_MODEL_ONLY') == '1':
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--force-color-profile=srgb'])
+            run_model_fallback_section(browser)
+            browser.close()
+        sys.exit(report())
     if os.environ.get('HMS_SEC_ONLY') == '1':
         with sync_playwright() as p:
             browser = p.chromium.launch(args=['--force-color-profile=srgb'])

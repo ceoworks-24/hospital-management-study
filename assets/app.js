@@ -1,6 +1,13 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v1.5.2 (Gemini 모델 자동 탐색·폴백)
+   - 키에 없는 모델을 골라 두면 실제 호출이 404('선택한 모델을 찾을 수 없다')로 막히던 문제를 고쳤습니다.
+   - callGemini가 404/모델 없음 응답을 받으면 v1beta/models 목록(supportedGenerationMethods에 generateContent가 있는 모델)을
+     조회해 flash 최신 안정 → 다른 gemini 텍스트 모델 순으로 자동 재시도하고, 성공한 모델로 설정을 바꿔 토스트로 알립니다.
+   - 설정의 '사용 가능한 모델 불러오기' 버튼으로 이 키에서 실제로 돌아가는 모델만 골라 볼 수 있습니다.
+     기본 후보(gemini-2.5-flash 등)와 키에서 확인된 목록을 합쳐 보여 주고, 확인된 목록은 localStorage에 남깁니다.
+
    v1.5.1 (병원 탭 정리)
    - 병원 히스토리는 '기록·축적·조회'에 집중합니다. 할 일(To-Do) 관리 UI를 걷어냈습니다.
      병원 목록의 미완료/완료 개수와 배지, 상세의 '할 일 모아보기', 기록 추가 폼·수정 모달·AI 확인 화면의 '다음 할 일' 입력을 모두 제거.
@@ -31,7 +38,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.1';
+  var APP_VERSION = '1.5.2';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -120,7 +127,9 @@
   }
 
   var toastTimer;
+  var lastToast = '';
   function toast(msg, isErr) {
+    lastToast = String(msg || '');
     toastEl.textContent = msg;
     toastEl.className = 'toast show' + (isErr ? ' err' : '');
     clearTimeout(toastTimer);
@@ -159,6 +168,14 @@
   var SET_KEY = 'hms.settings.v1';
   var API_KEY = 'hms.gemini.key';
   var DEFAULT_MODEL = 'gemini-2.5-flash';
+  /* Gemini API(v1beta) 기본 후보 모델명. 키마다 실제로 열려 있는 모델이 달라서 이 목록은 '기본 후보'이고,
+     '사용 가능한 모델 불러오기'나 모델 404 자동 폴백에서 models.list로 확인한 목록(settings.models)을 합쳐 씁니다. */
+  var BASE_MODELS = [
+    'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite',
+    'gemini-2.0-flash', 'gemini-2.0-flash-lite'
+  ];
+  var dynamicModels = [];   // models.list로 확인된 실제 모델 (settings.models에 저장)
+  var modelNotice = '';     // 설정 화면 모델 안내 문구
 
   var db = null;        // { version, decks, srs, log, daily, hospitals }
   var settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false };
@@ -182,6 +199,7 @@
     if (!Array.isArray(db.hospitals)) db.hospitals = [];
     migrate();
     try { settings = Object.assign({ model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }; }
+    dynamicModels = Array.isArray(settings.models) ? settings.models.slice(0, 80) : [];
     apiKey = localStorage.getItem(API_KEY) || '';
     pinRecord = readPinRecord();
   }
@@ -1551,12 +1569,12 @@
     var masked = apiKey ? dispMasked(apiKey) : '';
     h += '<div class="sec-head" style="margin-top:4px"><h3>AI 연결 (Gemini)</h3></div>';
     h += '<div class="set-group">' +
-      '<div class="set-row"><div class="tx"><b>모델</b><span>메모를 정리하고 문제를 만들 때 쓰는 모델</span></div></div>' +
+      '<div class="set-row"><div class="tx"><b>모델</b><span>메모를 정리하고 문제를 만들 때 쓰는 모델 · 키마다 쓸 수 있는 모델이 달라요</span></div></div>' +
       '<div class="pad" style="padding-top:0"><select class="select" data-bind="model" aria-label="Gemini 모델">' +
-        ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'].map(function (m) {
-          return '<option value="' + m + '"' + (settings.model === m ? ' selected' : '') + '>' + m + (m === 'gemini-2.5-flash' ? ' (권장)' : '') + '</option>';
-        }).join('') +
-      '</select></div>' +
+        modelOptionsHtml() +
+      '</select>' +
+      '<button class="btn ghost sm" style="width:100%;margin-top:8px" data-act="fetch-models">' + icon('check', 14) + '사용 가능한 모델 불러오기</button>' +
+      '<div id="modelNote">' + modelNoteHtml() + '</div></div>' +
       '<div class="pad" style="padding-top:0">' +
         '<label style="display:block;font-size:11.5px;font-weight:780;color:var(--slate-600);margin-bottom:6px" for="apiKeyInput">Gemini API 키</label>' +
         '<input class="input" id="apiKeyInput" type="password" data-bind="apiKey" autocomplete="off" spellcheck="false" placeholder="AIza... (Google AI Studio에서 발급)" value="">' +
@@ -1892,6 +1910,183 @@
      Gemini API
      ============================================================ */
   var GEMINI = 'https://generativelanguage.googleapis.com/v1beta';
+
+  /* ---------- 모델 목록 · 자동 폴백 (v1.5.2) ---------- */
+  function isTextModel(name) {
+    if (!name || name.indexOf('gemini') !== 0) return false;
+    return !/embedding|imagen|veo|tts|audio|live|image|video|computer-use|robotics|learnlm/.test(name);
+  }
+
+  /* flash 최신 안정 → 다른 gemini 텍스트 모델 순으로 정렬합니다. */
+  function rankModels(list) {
+    var seen = {};
+    return (list || []).filter(function (m) {
+      if (typeof m !== 'string' || !isTextModel(m) || seen[m]) return false;
+      seen[m] = true;
+      return true;
+    }).map(function (m) {
+      var s = 0;
+      if (/flash/.test(m)) s += 100;
+      if (/flash.*lite/.test(m)) s -= 15;
+      if (/pro/.test(m)) s += 60;
+      var v = /gemini-(\d+)\.(\d+)/.exec(m);
+      if (v) s += (Number(v[1]) * 10 + Number(v[2])) * 8;
+      if (/preview|exp|experimental/.test(m)) s -= 30;
+      return { m: m, s: s };
+    }).sort(function (a, b) {
+      return b.s - a.s || (a.m.length - b.m.length) || (a.m < b.m ? -1 : 1);
+    }).map(function (x) { return x.m; });
+  }
+
+  /* 기본 후보 + 키에서 확인된 모델 + 현재 선택 모델을 합쳐 정렬합니다. */
+  function mergedModels() {
+    var all = BASE_MODELS.slice();
+    dynamicModels.forEach(function (m) { if (all.indexOf(m) < 0) all.push(m); });
+    if (settings.model && all.indexOf(settings.model) < 0) all.push(settings.model);
+    return rankModels(all);
+  }
+
+  function modelOptionsHtml() {
+    var confirmed = {};
+    dynamicModels.forEach(function (m) { confirmed[m] = true; });
+    return mergedModels().map(function (m) {
+      var tag = m === DEFAULT_MODEL ? ' (권장)' : (confirmed[m] ? ' (키에서 확인됨)' : '');
+      return '<option value="' + esc(m) + '"' + (settings.model === m ? ' selected' : '') + '>' + esc(m) + tag + '</option>';
+    }).join('');
+  }
+
+  function modelNoteHtml() {
+    var msg = modelNotice || (dynamicModels.length
+      ? '이 키에서 확인된 모델 ' + dynamicModels.length + '개를 목록에 표시합니다.'
+      : '키에 실제로 열려 있는 모델은 키마다 달라요. <b>사용 가능한 모델 불러오기</b>를 누르면 이 키에서 동작하는 모델만 목록에 담깁니다.');
+    return '<p class="help">' + msg + '</p>';
+  }
+
+  /* 모델 목록·안내 문구만 DOM에서 갈아끼읍니다(입력 중인 API 키칸을 지우지 않기 위해). */
+  function refreshModelDom() {
+    var sel = document.querySelector('select[data-bind="model"]');
+    if (sel) {
+      sel.innerHTML = modelOptionsHtml();
+      sel.value = settings.model;
+    }
+    var note = document.getElementById('modelNote');
+    if (note) note.innerHTML = modelNoteHtml();
+  }
+
+  function rememberModels(list) {
+    if (!Array.isArray(list) || !list.length) return;
+    dynamicModels = list.slice(0, 80);
+    settings.models = dynamicModels.slice();
+    persistSettings();
+  }
+
+  /* 이 키에서 generateContent가 가능한 실제 모델 목록(모델명만) */
+  async function fetchAvailableModels(key) {
+    key = key || apiKey;
+    if (!key) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
+    var res;
+    try {
+      res = await netFetch(GEMINI + '/models?pageSize=200&key=' + encodeURIComponent(key));
+    } catch (e) {
+      throw new Error('네트워크 오류로 모델 목록을 불러오지 못했어요. 연결 상태를 확인해 주세요.');
+    }
+    if (!res.ok) {
+      var txt = ''; try { txt = await res.text(); } catch (e) {}
+      throw new Error(apiError(res.status, txt));
+    }
+    var j = {};
+    try { j = await res.json(); } catch (e) {}
+    var out = [];
+    (j.models || []).forEach(function (m) {
+      var name = String((m && m.name) || '').replace(/^models\//, '');
+      var methods = (m && m.supportedGenerationMethods) || [];
+      if (!name || methods.indexOf('generateContent') < 0 || !isTextModel(name)) return;
+      if (out.indexOf(name) < 0) out.push(name);
+    });
+    return out;
+  }
+
+  async function refreshModelList(key) {
+    var list = await fetchAvailableModels(key);
+    rememberModels(list);
+    return list;
+  }
+
+  /* 선택 모델을 동작하는 모델로 바꾸고 설정에 저장합니다. 바뀌면 토스트로 알립니다. */
+  function setWorkingModel(model, notify) {
+    if (!model) return false;
+    var changed = settings.model !== model;
+    settings.model = model;
+    persistSettings();
+    if (changed) modelNotice = '키에서 실제로 동작하는 모델은 <b>' + esc(model) + '</b>입니다. 자동으로 연결해 두었어요.';
+    if (changed && notify) toast('지원되는 모델(' + model + ')로 자동 연결했어요');
+    refreshModelDom();
+    return changed;
+  }
+
+  /* 404·모델 없음 응답인지 판별합니다. */
+  function modelMissingError(status, body) {
+    var msg = '';
+    try { msg = (JSON.parse(body).error || {}).message || ''; } catch (e) {}
+    if (status === 404) return true;
+    return /not found|is not found for API version|does not exist|not supported for generateContent|is not supported for this API version|unsupported model/i.test(msg);
+  }
+
+  /* generateContent 한 번 호출 — 결과를 상태 객체로 돌려줍니다(예외로 던지지 않음). */
+  async function geminiGenerate(model, bodyReq) {
+    var out = { ok: false };
+    try {
+      out.res = await netFetch(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
+    } catch (e) {
+      out.network = true;
+      out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
+      return out;
+    }
+    if (!out.res.ok) {
+      var txt = ''; try { txt = await out.res.text(); } catch (e) {}
+      out.status = out.res.status;
+      out.modelMissing = modelMissingError(out.res.status, txt);
+      out.error = new Error(apiError(out.res.status, txt));
+      return out;
+    }
+    var data = {};
+    try { data = await out.res.json(); } catch (e) {
+      out.error = new Error('AI 응답을 읽지 못했어요. 다시 시도해 주세요.');
+      return out;
+    }
+    var cand = (data.candidates || [])[0] || {};
+    var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
+    if (!text) { out.error = new Error('AI 응답이 비어 있어요. 다시 시도해 주세요.'); return out; }
+    try { out.value = parseJsonLoose(text); } catch (e) { out.error = e; return out; }
+    out.ok = true;
+    out.model = model;
+    return out;
+  }
+
+  /* 모델 정보 한 건 조회(GET models/{model}) — 연결 테스트용 */
+  async function probeModel(model) {
+    var out = { ok: false };
+    try {
+      out.res = await netFetch(GEMINI + '/models/' + encodeURIComponent(model) + '?key=' + encodeURIComponent(apiKey));
+    } catch (e) {
+      out.network = true;
+      out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
+      return out;
+    }
+    if (!out.res.ok) {
+      var txt = ''; try { txt = await out.res.text(); } catch (e) {}
+      out.status = out.res.status;
+      out.modelMissing = modelMissingError(out.res.status, txt);
+      out.error = new Error(apiError(out.res.status, txt));
+      return out;
+    }
+    var j = {};
+    try { j = await out.res.json(); } catch (e) {}
+    out.ok = true;
+    out.display = j.displayName || model;
+    return out;
+  }
 
   var GROUNDING_RULES = [
     '[절대 규칙 — 엄격한 근거 제한]',
@@ -2235,23 +2430,50 @@
         responseSchema: schema
       }
     };
-    var url = GEMINI + '/models/' + encodeURIComponent(settings.model) + ':generateContent?key=' + encodeURIComponent(apiKey);
-    var res;
-    try {
-      res = await netFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
-    } catch (e) {
-      throw new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
+
+    var original = settings.model || DEFAULT_MODEL;
+    var queue = [original];
+    var tried = {};
+    var switched = false;
+    var listed = false;
+    var lastErr = null;
+
+    while (queue.length) {
+      var model = queue.shift();
+      if (!model || tried[model]) continue;
+      tried[model] = true;
+      var r = await geminiGenerate(model, bodyReq);
+      if (r.ok) {
+        if (switched) {
+          /* 이어서 앱이 자기 안내 토스트를 띄우므로, 자동 연결 안내는 그 뒤(2.7초)에 보여 줍니다. */
+          var changed = setWorkingModel(model, false);
+          if (changed) setTimeout(function () { toast('지원되는 모델(' + model + ')로 자동 연결했어요'); }, 2700);
+        }
+        return r.value;
+      }
+      lastErr = r.error;
+      /* 네트워크·키·한도 오류는 모델 문제가 아니므로 그대로 안내합니다. */
+      if (!r.modelMissing) throw r.error;
+
+      /* 404 / 모델 없음 → 남은 후보가 있으면 계속, 없으면 키의 실제 모델 목록을 받아 자동 재시도 */
+      if (queue.length) continue;
+      if (!listed) {
+        listed = true;
+        var found = null;
+        try { found = await refreshModelList(apiKey); } catch (e) { found = null; }
+        var pool = rankModels(found && found.length ? found : mergedModels());
+        pool.forEach(function (m) {
+          if (!tried[m] && queue.indexOf(m) < 0) queue.push(m);
+        });
+        queue = queue.slice(0, 4);
+        if (queue.length) switched = true;
+      }
     }
-    if (!res.ok) {
-      var txt = '';
-      try { txt = await res.text(); } catch (e) {}
-      throw new Error(apiError(res.status, txt));
+
+    if (lastErr) {
+      throw new Error(lastErr.message + ' 이 키에서 쓸 수 있는 다른 Gemini 모델로도 연결하지 못했어요. 설정의 「사용 가능한 모델 불러오기」로 모델을 골라 주세요.');
     }
-    var data = await res.json();
-    var cand = (data.candidates || [])[0] || {};
-    var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
-    if (!text) throw new Error('AI 응답이 비어 있어요. 다시 시도해 주세요.');
-    return parseJsonLoose(text);
+    throw new Error('Gemini 호출에 실패했어요. 설정에서 모델과 키를 확인해 주세요.');
   }
 
   async function interpretMemo(memo, title) {
@@ -2304,23 +2526,70 @@
     return created;
   }
 
+  /* 설정의 '사용 가능한 모델 불러오기' — 이 키에서 실제로 도는 모델만 목록에 답니다. */
+  async function loadModels() {
+    if (offlineBlocked()) return;
+    var keyInput = document.getElementById('apiKeyInput');
+    if (keyInput && keyInput.value.trim()) apiKey = keyInput.value.trim();
+    if (!apiKey) { toast('먼저 API 키를 입력해 주세요.', true); return; }
+    toast('모델 목록 불러오는 중…');
+    try {
+      var list = await refreshModelList(apiKey);
+      if (!list.length) {
+        modelNotice = '이 키로는 generateContent를 지원하는 Gemini 텍스트 모델을 찾지 못했어요. 키 권한·결제 설정을 확인해 주세요.';
+        refreshModelDom();
+        toast('사용 가능한 모델이 없어요.', true);
+        return;
+      }
+      if (list.indexOf(settings.model) < 0) {
+        var first = rankModels(list)[0];
+        if (first) setWorkingModel(first, true);   // 지금 모델이 키에 없으면 실제 동작하는 모델로 바꿉니다.
+        modelNotice = '이 키에서 확인된 모델 ' + list.length + '개 · 선택한 모델이 키에 없어 <b>' + esc(settings.model) + '</b>(으)로 맞췄어요.';
+        refreshModelDom();
+      } else {
+        modelNotice = '이 키에서 확인된 모델 ' + list.length + '개 · 지금 모델(<b>' + esc(settings.model) + '</b>)도 사용할 수 있어요.';
+        refreshModelDom();
+        toast('사용 가능한 모델 ' + list.length + '개를 불러왔어요');
+      }
+    } catch (e) {
+      toast(e.message || '모델 목록을 불러오지 못했어요.', true);
+    }
+  }
+
   async function testConnection() {
     if (offlineBlocked()) return;
     var keyInput = document.getElementById('apiKeyInput');
     if (keyInput && keyInput.value.trim()) apiKey = keyInput.value.trim();
     if (!apiKey) { toast('먼저 API 키를 입력해 주세요.', true); return; }
     toast('연결 확인 중…');
-    try {
-      var res = await netFetch(GEMINI + '/models/' + encodeURIComponent(settings.model) + '?key=' + encodeURIComponent(apiKey));
-      if (!res.ok) {
-        var txt = ''; try { txt = await res.text(); } catch (e) {}
-        throw new Error(apiError(res.status, txt));
-      }
-      var j = await res.json();
-      toast('연결됐어요 · ' + (j.displayName || settings.model));
-    } catch (e) {
-      toast(e.message || '연결에 실패했어요.', true);
+
+    /* 먼저 키의 모델 목록을 받아 오고(실패해도 단일 모델 확인은 계속), 선택 모델부터 차례로 확인합니다. */
+    var listed = null;
+    try { listed = await refreshModelList(apiKey); } catch (e) { listed = null; }
+    var candidates = [];
+    if (listed && listed.length) {
+      if (listed.indexOf(settings.model) >= 0) candidates.push(settings.model);
+      rankModels(listed).forEach(function (m) { if (candidates.indexOf(m) < 0) candidates.push(m); });
+    } else if (settings.model) {
+      candidates.push(settings.model);
     }
+    candidates = candidates.slice(0, 4);
+    var lastErr = null;
+    for (var i = 0; i < candidates.length; i++) {
+      var r = await probeModel(candidates[i]);
+      if (r.ok) {
+        var changed = candidates[i] !== settings.model;
+        if (changed) setWorkingModel(candidates[i], false);
+        refreshModelDom();
+        toast(changed
+          ? '지원되는 모델(' + candidates[i] + ')로 자동 연결했어요'
+          : '연결됐어요 · ' + (r.display || candidates[i]));
+        return;
+      }
+      lastErr = r.error;
+      if (!r.modelMissing) { toast(r.error.message, true); return; }
+    }
+    toast(lastErr ? lastErr.message : '연결에 실패했어요.', true);
   }
 
   /* ============================================================
@@ -2418,7 +2687,7 @@
   function buildPayload() {
     return {
       app: 'hospital-management-study', version: SCHEMA_VERSION, appVersion: APP_VERSION, exportedAt: nowIso(),
-      settings: { model: settings.model },
+      settings: { model: settings.model, models: dynamicModels.slice(0, 80) },
       counts: { decks: db.decks.length, hospitals: db.hospitals.length, histories: histTotal() },
       data: db
     };
@@ -2535,6 +2804,11 @@
           createdAt: data.createdAt || nowIso()
         };
         if (payload.settings && payload.settings.model) { settings.model = payload.settings.model; persistSettings(); }
+        if (payload.settings && Array.isArray(payload.settings.models)) {
+          dynamicModels = payload.settings.models.slice(0, 80);
+          settings.models = dynamicModels.slice();
+          persistSettings();
+        }
         migrate();
         persist();
         ui.view = 'library'; ui.deckId = null; ui.session = null; ui.gen = null;
@@ -2751,6 +3025,7 @@
         });
         break;
       case 'test-key': testConnection(); break;
+      case 'fetch-models': loadModels(); break;
       case 'export-open': openExportDialog(); break;
       case 'export-enc': {
         var exp1 = document.getElementById('expPw'), exp2 = document.getElementById('expPw2');
@@ -2809,6 +3084,7 @@
             localStorage.removeItem(DB_KEY);
             localStorage.removeItem(SET_KEY);
             settings = { model: DEFAULT_MODEL };
+            dynamicModels = []; modelNotice = '';
             seed();
             ui.view = 'home'; ui.session = null; ui.gen = null; ui.deckId = null; ui.add = blankAdd();
             ui.hosId = null; ui.histAi = null; ui.hist = blankHist(); ui.hosSearch = '';
@@ -3744,6 +4020,8 @@
       return {
         view: ui.view, decks: db.decks.length, due: dueItems().length,
         todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model,
+        models: dynamicModels.slice(0, 80), modelNotice: modelNotice, lastToast: lastToast,
+        modelOptions: mergedModels(),
         memos: memos, quizzes: quizzes, variants: variants,
         hospitals: db.hospitals.length,
         histories: histTotal(),
