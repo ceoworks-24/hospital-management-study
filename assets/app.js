@@ -1579,7 +1579,7 @@
       '<div class="set-row"><div class="tx"><b>앱 PIN 잠금</b><span>' +
         (hasPin()
           ? 'PIN ' + Number(pinRecord.len) + '자리로 잠궈 두었습니다. 앱을 새로 열거나 새로고침하면 PIN을 먼저 묻고, 맞히기 전에는 자료가 화면에 나오지 않습니다.'
-          : 'PIN을 설정하면 앱을 열 때 잠금 화면이 먼저 뜨고, 맞힌 뒤에만 자료가 보입니다. PIN은 SHA-256 해시로만 저장되고 평문으로 남지 않습니다.') +
+          : 'PIN을 설정하면 앱을 열 때 잠금 화면이 먼저 뜨고, 맞힌 뒤에만 자료가 보입니다. PIN은 SHA-256 해시로만 저장되어 잊으면 복구할 수 없고, 브라우저 사이트 데이터를 지워야 풀립니다(자료도 함께 지워짐).') +
         '</span></div><span class="val">' + (hasPin() ? '설정됨' : '꺼짐') + '</span></div>' +
       '<div class="pad" style="padding-top:0"><div class="btn-row" style="margin-top:0">' +
         (hasPin()
@@ -1617,7 +1617,7 @@
       '<h3>' + title + '</h3>' +
       '<p>' + (mode === 'remove'
         ? '지금 쓰는 PIN을 입력하면 잠금이 해제됩니다.'
-        : '숫자 4~6자리로 정해 주세요. PIN은 SHA-256 해시로만 저장되고 평문으로 남지 않습니다.') + '</p>';
+        : '숫자 4~6자리로 정해 주세요. PIN은 SHA-256 해시로만 저장되고 평문으로 남지 않습니다. 잊으면 복구할 수 없어 사이트 데이터를 지워야 하니, 기억할 수 있는 번호로 정해 주세요.') + '</p>';
     if (mode !== 'setup') {
       h += '<div class="field" style="margin-top:12px"><label for="pinCur">지금 PIN</label>' +
         '<input class="input" id="pinCur" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="4~6자리"></div>';
