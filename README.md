@@ -6,7 +6,23 @@
 - **저장소**: https://github.com/ceoworks-24/hospital-management-study
 - 화면 기준: 390 × 844 (Galaxy S23+). 데스크톱에서는 중앙 모바일 프레임으로 표시됩니다.
 - 외부 CDN·폰트·이미지 의존성 없음. 정적 파일만으로 동작합니다.
-- 현재 버전 **2.2.1** (서비스 워커 캐시 `hms-v2.2.1`)
+- 현재 버전 **2.2.2** (서비스 워커 캐시 `hms-v2.2.2`)
+
+## v2.2.2에서 달라진 점 — Gemini 응답 속도 최적화 (responseSchema 제거 · 타임아웃 25초)
+
+증상: **"연결 테스트(GET)는 바로 되는데, 막 메모·지식 추가(generateContent)만 계속 12초 타임아웃으로 3개 모델 모두 끊김"**
+
+1. **구조 강제(responseSchema)를 보내지 않습니다**
+   - Gemini가 매 호출마다 스키마를 컴파일하며 응답을 늦추던 원인을 없애고, `generationConfig`에는 `responseMimeType: 'application/json'`만 둡니다.
+   - 대신 각 프롬프트(`buildStudyPrompt` · `buildReviewPrompt` · `buildHistPrompt` · `buildHistAddPrompt`)에 **필수 필드·타입·enum과 예시 JSON 구조**를 짧게 명시해 AI가 곧바로 JSON을 뱉게 했습니다.
+   - 그래도 코드블록·끝 쉼표·스마트 따옴표가 섞이면 `parseJsonLoose`가 한 번 다듬어 살리고, JSON이 아니면 다른 모델로 헛돌지 않고 **"AI가 JSON 형식이 아닌 답을 보냈어요"** 로 바로 안내합니다.
+   - 근거 제한 규칙 문구도 중복을 덜어 프롬프트를 가볍게 했습니다.
+
+2. **타임아웃 여유** — 단일 시도 **25초**(15·20문항 복습 **35초**). 13~18초가 걸리는 정상 응답이 중간에 끊기지 않습니다. 타임아웃 시 다음 빠른 모델로 우회(최대 3회)하는 로직은 그대로입니다.
+
+3. **연결 테스트가 생성 경로까지 확인** — 모델 정보 조회(GET) 뒤에 **8토큰짜리 가벼운 `generateContent`** 를 한 번 더 보내고 **`연결됐어요 · Gemini 2.5 Flash · 생성 0.8초`** 처럼 응답 시간을 보여 줍니다. 키·네트워크는 되는데 실제 생성이 막히는 상황을 설정 화면에서 바로 구분할 수 있습니다.
+
+4. **그대로 유지** — 병원 막 메모 AI 매칭(v2.2.0), 복습 문제 수 선택(v2.1.0), 지식 허브(v2.0.0), 보안 4종, 안드로이드 뒤로가기, 백업·데이터 호환, PWA 오프라인.
 
 ## v2.2.1에서 달라진 점 — AI 응답 타임아웃 자동 우회 · 속도 개선
 
@@ -145,7 +161,7 @@ index.html              앱 셸 (뷰는 JS가 렌더링)
 assets/style.css        화이트/슬레이트 + 인디고 디자인 시스템
 assets/app.js           화면 · 지식 허브 · 복습 출제 · Gemini 호출 · 간격 반복 · 보안 · 백업
 manifest.webmanifest    PWA 매니페스트 (name/short_name: 병원경영스터디)
-sw.js                   서비스 워커 (hms-v2.2.0 캐시)
+sw.js                   서비스 워커 (hms-v2.2.2 캐시)
 icons/                  아이콘 (192/512/180/maskable/SVG)
 tools/make_icons.py     아이콘 생성 스크립트
 tools/verify_live.py    라이브 URL Playwright 검증 스크립트
@@ -195,33 +211,35 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
 ## 검증
 
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
-Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSchema · generationConfig**를 캡처해 검사합니다.
+Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · generationConfig**를 캡처해 검사합니다(responseSchema가 전혀 전송되지 않는지 포함).
 
-- 앱 이름 · 버전 2.2.1 · 서비스 워커 `hms-v2.2.1` 캐시
-- AI 타임아웃 자동 우회(v2.2.1): 기본 모델 flash-lite · 기본 타임아웃 12초 · 모델 순위 flash-lite → 2.0-flash → 2.5-flash ·
+- 앱 이름 · 버전 2.2.2 · 서비스 워커 `hms-v2.2.2` 캐시 · 기본 타임아웃 25초(15·20문항 35초)
+- AI 응답 속도(v2.2.2): 모든 AI 요청에 `responseSchema` 없음 · `responseMimeType: application/json` · 프롬프트의 필드·타입·enum JSON 지시 ·
+  연결 테스트가 가벼운 `generateContent`까지 보내고 응답 시간(초)을 표시
+- AI 타임아웃 자동 우회(v2.2.1): 기본 모델 flash-lite · 기본 타임아웃 25초 · 모델 순위 flash-lite → 2.0-flash → 2.5-flash ·
   설정 모델 목록의 권장·가장 빠름/빠른 응답 표시 · 첫 모델 지연 → 다음 빠른 모델(2.0-flash) 자동 우회 성공과 지연 안내 토스트 ·
   모든 모델 지연 시 3회 시도 후 한국어 안내·입력 화면 유지 · 예전 기본 모델 자동 이동·목록 유지
 - 병원 막 메모(v2.2.0): 앱바 `+`·본문 버튼 진입 · AI 호출 1회 · 프롬프트에 등록 병원 목록/원문/지어내기 금지 ·
-  스키마(병원 매칭·신규 5필드 + 날짜·구분·제목·요약·핵심 포인트) · `thinkingBudget: 0`
+  프롬프트 JSON 지시(병원 매칭·신규 5필드 + 날짜·구분·제목·요약·핵심 포인트) · `thinkingBudget: 0`
 - 기존 병원 매칭 → 확인 화면 미리보기 · 병원 검색 필터·선택 · 새 병원 토글·이름/지역/메모 · 제목·핵심 포인트 수정
 - [병원 히스토리에 저장] 추가 AI 호출 0 · 구조화 저장(title/summary/keyPoints/raw) · 병원 상세 이동 · 뒤로가기
 - 신규 병원 제안 → 병원 자동 생성·저장 / AI 없이 바로 저장(기존 선택·검색어로 신규) / 미선택·빈 메모 안내
 - 하단 탭 4개(홈 · 지식 · 병원 · 통계), 390px 균등 폭, 가로 넘침 없음
-- 지식 추가: **AI 호출 1회**, 스키마에 카드·퀴즈 없음, `thinkingBudget: 0` 전송, 문제 생성 금지 프롬프트,
+- 지식 추가: **AI 호출 1회**, JSON 지시에 카드·퀴즈 없음, `thinkingBudget: 0` 전송, 문제 생성 금지 프롬프트,
   확인 화면 수정 → **저장 시 추가 호출 0**, 카드·퀴즈 미생성, 원문·요약·핵심 포인트 저장
 - 두 번째 메모가 기존 카테고리로 분류되어 같은 카테고리에 누적
 - [AI 없이 그대로 저장]: 호출 0, 원문 메모만 저장
 - 지식 허브: 노트 수 · 노트/원문 메모 목록 · 검색(노트·메모) · 결과 없음 안내 · 노트 수정(요약·핵심 포인트) · 카테고리 이동
 - 전체 지식 복습: 기본 10문항 · `noteId`/`sourceQuote` 연결 · 4유형 · 세션 풀이 · 학습 완료 · 오늘 기록
 - 복습 문제 수 선택: 홈·카테고리 칩 4개(5·10·15·20) · 기본 10 · 선택값 localStorage 유지 · 프롬프트 `정확히 N문항` · 세션 문항 수 일치 ·
-  저장된 문제 복습 채우기 · 로컬 출제 5문제 이내 · 20문제는 짧은 AI 타임아웃에서도 20초로 완주 · 지연 시 3개 모델 시도 후 중단
+  저장된 문제 복습 채우기 · 로컬 출제 5문제 이내 · 20문제는 35초 타임아웃으로 완주 · 지연 시 3개 모델 시도 후 중단
 - 전체 지식 다운로드: 지식 탭 버튼 · 형식 모달 · 빈 지식 안내 토스트 · `.doc` 파일명/워드 HTML/카테고리 h2/노트 h3/요약 인용/불릿/원문 메모 · `.md` BOM/구조/인용·불릿 · 모달 닫힘
 - 카테고리 복습: 해당 카테고리 노트만으로 출제
 - 키 없음/차단 모드: 로컬 문제로 복습, AI 호출 0건
-- `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 22초 타임아웃 → 다음 빠른 모델 자동 우회 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
+- `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 타임아웃 → 다음 빠른 모델 자동 우회 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**2026-11-30 라이브 검증: 298 / 298 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `bf5f0dc`). 로컬 서버에서도 같은 298개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다.
+**2026-11-30 라이브 검증: 302 / 302 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `7f659e8`). 로컬 서버(v2.2.2 파일)에서도 같은 302개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다. 실제 키에서의 응답 속도(2~5초)는 성우 님 기기에서 마지막으로 확인할 항목입니다.
 
 검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_ai_settings.png`(AI 모델 설정 · 권장·가장 빠름 표시) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
