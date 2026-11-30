@@ -1950,7 +1950,10 @@
     var confirmed = {};
     dynamicModels.forEach(function (m) { confirmed[m] = true; });
     return mergedModels().map(function (m) {
-      var tag = m === DEFAULT_MODEL ? ' (권장)' : (confirmed[m] ? ' (키에서 확인됨)' : '');
+      var tags = [];
+      if (m === DEFAULT_MODEL) tags.push('권장');
+      if (confirmed[m]) tags.push('키에서 확인됨');
+      var tag = tags.length ? ' (' + tags.join(' · ') + ')' : '';
       return '<option value="' + esc(m) + '"' + (settings.model === m ? ' selected' : '') + '>' + esc(m) + tag + '</option>';
     }).join('');
   }

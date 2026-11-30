@@ -445,7 +445,8 @@ def run_model_fallback_section(browser):
     opt_sel = p4.eval_on_selector('select[data-bind="model"]', 'el => el.value')
     check('모델 불러오기: 선택 모델 유지', opt_sel == 'gemini-2.5-flash', opt_sel)
     opt_texts = p4.eval_on_selector_all('select[data-bind="model"] option', 'els => els.map(e => e.textContent)')
-    check('모델 불러오기: 확인된 모델 표시', any('gemini-2.5-flash (권장)' in t for t in opt_texts), opt_texts)
+    check('모델 불러오기: 확인된 모델 표시', any('gemini-2.5-flash (권장 · 키에서 확인됨)' in t for t in opt_texts) and
+          any('gemini-2.5-pro (키에서 확인됨)' in t for t in opt_texts), opt_texts)
     check('모델 불러오기: 확인된 목록에 임베딩·이미지 모델 없음',
           not any('embedding' in t or 'imagen' in t for t in opt_texts), opt_texts)
     check('모델 불러오기: 토스트 안내', '모델 4개를 불러왔어요' in p4.evaluate('window.HMS.getState().lastToast'), p4.evaluate('window.HMS.getState().lastToast'))
