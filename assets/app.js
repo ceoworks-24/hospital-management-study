@@ -90,7 +90,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '2.2.1';
+  var APP_VERSION = '2.2.2';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -313,8 +313,8 @@
     var n = Number(settings.reviewCount);
     return REVIEW_COUNTS.indexOf(n) >= 0 ? n : REVIEW_COUNT_DEFAULT;
   }
-  /* 문항이 많을수록 응답이 길어지므로 AI 타임아웃을 문항 수에 맞춰 둡니다. */
-  function reviewCountTimeout(n) { return Number(n) >= 15 ? 20000 : AI_TIMEOUT_MS; }
+  /* 문항이 많을수록 응답이 길어지므로 AI 타임아웃을 문항 수에 맞춰 둡니다. (v2.2.2: 15·20문항은 35초) */
+  function reviewCountTimeout(n) { return Number(n) >= 15 ? 35000 : AI_TIMEOUT_MS; }
   /* 고른 문제 수를 저장하고 화면의 칩 표시만 바꿉니다(다시 그리지 않아 스크롤·뒤로가기가 그대로). */
   function applyReviewCount(n) {
     if (REVIEW_COUNTS.indexOf(n) < 0) return;
@@ -2408,9 +2408,10 @@
   }
   function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
 
-  /* v2.2.1 AI 호출 타임아웃 — 한 모델을 오래 기다리지 않고 12초에서 끊고, 곧바로 다음 빠른 모델로 우회합니다.
-     15·20문항 복습처럼 응답이 긴 호출만 reviewCountTimeout이 20초를 돌려줍니다. */
-  var AI_TIMEOUT_MS = 12000;
+  /* v2.2.2 AI 호출 타임아웃 — 13~18초가 걸리는 정상 응답도 끊기지 않도록 25초까지 기다립니다.
+     그래도 오지 않으면 곧바로 다음 빠른 모델로 우회합니다(최대 3회).
+     15·20문항 복습처럼 응답이 긴 호출만 reviewCountTimeout이 35초를 돌려줍니다. */
+  var AI_TIMEOUT_MS = 25000;
   function withAiTimeout(url, init, ms) {
     var limit = ms || AI_TIMEOUT_MS;
     if (typeof AbortController === 'undefined') return netFetch(url, init);
@@ -2464,9 +2465,57 @@
     var cand = (data.candidates || [])[0] || {};
     var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
     if (!text) { out.error = new Error('AI 응답이 비어 있어요. 다시 시도해 주세요.'); return out; }
-    try { out.value = parseJsonLoose(text); } catch (e) { out.error = e; return out; }
+    try { out.value = parseJsonLoose(text); } catch (e) {
+      /* v2.2.2: 깨진 JSON은 다른 모델로 다시 시도해도 같으므로 바로 안내합니다. */
+      out.jsonError = true;
+      out.error = new Error('AI가 JSON 형식이 아닌 답을 보냈어요. 다시 시도해 주세요.');
+      return out;
+    }
     out.ok = true;
     out.model = model;
+    return out;
+  }
+
+  /* v2.2.2 연결 테스트의 생성 경로 확인 — 8토큰짜리 아주 가벼운 generateContent를 보내
+     실제 생성이 되는지와 걸린 시간(초)을 함께 봅니다. 모델 정보 조회(GET)와 달리 서버 생성 단계까지 지나갑니다. */
+  var PROBE_TIMEOUT_MS = 10000;
+  function probeNow() {
+    return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+  }
+  async function probeGenerate(model) {
+    var out = { ok: false, seconds: 0 };
+    var t0 = probeNow();
+    try {
+      out.res = await withAiTimeout(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
+        {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: '연결 확인입니다. 다른 말 없이 ok 라고만 답하세요.' }] }],
+            generationConfig: { temperature: 0, maxOutputTokens: 8 }
+          })
+        }, PROBE_TIMEOUT_MS);
+    } catch (e) {
+      out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
+      if (e && e.hmsTimeout) { out.timeout = true; return out; }
+      out.network = true;
+      out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
+      return out;
+    }
+    out.seconds = ((probeNow() - t0) / 1000).toFixed(1);
+    if (!out.res.ok) {
+      var txt = ''; try { txt = await out.res.text(); } catch (e) {}
+      out.status = out.res.status;
+      out.modelMissing = modelMissingError(out.res.status, txt);
+      out.error = new Error(apiError(out.res.status, txt));
+      return out;
+    }
+    var data = {};
+    try { data = await out.res.json(); } catch (e) {}
+    var cand = (data.candidates || [])[0] || {};
+    var text = ((cand.content || {}).parts || []).map(function (p) { return p.text || ''; }).join('');
+    if (!text) { out.error = new Error('생성 응답이 비어 있어요.'); return out; }
+    out.ok = true;
+    out.text = text;
     return out;
   }
 
@@ -2495,74 +2544,45 @@
   }
 
   var GROUNDING_RULES = [
-    '[절대 규칙 — 엄격한 근거 제한]',
-    '1. 반드시 아래 원문 자료에 실제로 적힌 사실·수치·기준·표현만 사용하세요.',
-    '2. 원문에 없는 외부 지식, 배경 설명, 일반론, 추측, 최신 제도·법조문·통계·사례를 절대 추가하지 마세요. 당신이 아는 병원 경영 상식도 쓰지 마세요.',
-    '3. 숫자·비율·금액·기간·기준은 원문에 적힌 값과 단위를 그대로 쓰세요. 계산하거나 바꾸지 마세요.',
-    '4. 원문만으로 답할 수 없는 문제는 만들지 마세요. 항목 수가 적어도 됩니다.',
-    '5. 모든 카드와 퀴즈에 sourceQuote를 넣고, 그 안에는 원문에서 글자 그대로 복사한 문장이나 구절만 넣으세요. 원문에 없는 문장을 sourceQuote로 쓰면 안 됩니다.',
-    '6. 해설(explanation)도 원문에 근거해서만 1~2문장으로 쓰세요.'
+    '[근거 제한 — 아래 자료에 적힌 것만]',
+    '1. 원문에 실제로 적힌 사실·수치·기준·표현만 쓰고, 외부 지식·일반론·추측·법조문·통계·사례를 더하지 마세요.',
+    '2. 숫자·비율·금액·기간은 원문 값과 단위 그대로 쓰고, 계산하거나 바꾸지 마세요.',
+    '3. 원문으로 답할 수 없는 항목은 만들지 마세요(개수가 적어도 됩니다).',
+    '4. sourceQuote에는 원문에서 글자 그대로 복사한 문장만 넣고, 해설(explanation)도 원문 근거로 1~2문장만 쓰세요.'
   ].join('\n');
 
-  /* v2.0.0 지식 추가 — AI 호출 1번으로 카테고리 배정 + 요약 + 지식 노트만 받습니다(카드·퀴즈 없음). */
-  var STUDY_SCHEMA = {
-    type: 'OBJECT',
-    properties: {
-      categoryMode: { type: 'STRING', enum: ['existing', 'new'] },
-      categoryId: { type: 'STRING' },
-      title: { type: 'STRING' },
-      memoTitle: { type: 'STRING' },
-      summary: { type: 'STRING' },
-      understoodSummary: { type: 'STRING' },
-      clarificationQuestion: { type: 'STRING' },
-      notes: {
-        type: 'ARRAY', items: {
-          type: 'OBJECT',
-          properties: {
-            title: { type: 'STRING' },
-            summary: { type: 'STRING' },
-            keyPoints: { type: 'ARRAY', items: { type: 'STRING' } },
-            sourceQuote: { type: 'STRING' }
-          },
-          required: ['title', 'summary', 'keyPoints', 'sourceQuote']
-        }
-      }
-    },
-    required: ['categoryMode', 'title', 'memoTitle', 'summary', 'understoodSummary', 'clarificationQuestion', 'notes']
-  };
-
+  /* v2.0.0 지식 추가 — AI 호출 1번으로 카테고리 배정 + 요약 + 지식 노트만 받습니다(카드·퀴즈 없음).
+     v2.2.2: responseSchema 대신 아래 JSON 형식을 프롬프트로 지시합니다(응답 2~5초 목표). */
   function buildStudyPrompt(memo, title) {
     return [
-      '당신은 병원 경영 실무 학습 앱의 “지식 허브 정리 도우미”입니다. 사용자가 방금 붙여넣은 업무 메모를 읽고, (1) 어느 카테고리에 넣을지 판단하고 (2) 나중에 복습 문제로 되살릴 수 있는 지식 노트로 정리하세요.',
-      '',
-      '[이번 호출의 범위 — 문제는 만들지 않습니다]',
-      '- 카드·퀴즈·O/X 문제를 만들지 마세요. 복습 문제는 저장된 지식 전체에서 따로 출제합니다.',
-      '- 한 번의 응답으로 카테고리 배정·요약·지식 노트만 채우고 빠르게 끝내세요.',
+      '병원 경영 실무 학습 앱의 “지식 허브 정리 도우미”입니다. 붙여넣은 업무 메모를 읽고 카테고리를 골라 지식 노트로 정리하세요.',
+      '카드·퀴즈·O/X 문제는 만들지 마세요. 복습 문제는 저장된 지식 전체에서 따로 출제합니다.',
       '',
       GROUNDING_RULES,
       '',
-      '[카테고리 배정]',
-      '- 아래 [기존 카테고리] 중 이 메모를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
-      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
-      '- 메모 일부만 맞으면 가장 많이 맞는 하나만 고르세요.',
+      '[카테고리]',
+      '- [기존 카테고리] 중 맞는 곳이 있으면 categoryMode="existing"과 그 id(categoryId)를 쓰세요. 일부만 맞으면 가장 많이 맞는 하나만.',
+      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고 title에 새 카테고리 이름(20자 이내)을 넣으세요.',
       '',
       '[기존 카테고리]',
       categoryBrief(),
       '',
-      '[해석 — 사용자가 바로 판단할 수 있게]',
-      '- understoodSummary: 이 메모가 무엇에 대한 것인지·핵심 주장·대상·다음 할 일이 드러나게 한국어 2~3문장.',
-      '- 확실하지 않아 확인이 필요한 부분은 그 문장 끝에 [확인 필요: 무엇이 불확실한지] 형식으로 짧게 붙이세요.',
-      '- clarificationQuestion: 의도가 갈릴 수 있을 때 사용자에게 던질 짧은 질문 1개(40자 이내). 충분히 분명하면 빈 문자열 "".',
+      '[해석]',
+      '- understoodSummary: 무엇에 대한 메모이고 핵심 주장·대상·다음 할 일이 드러나는 한국어 2~3문장. 불확실한 부분은 문장 끝에 [확인 필요: 무엇이 불확실한지] 형식으로.',
+      '- clarificationQuestion: 의도가 갈릴 때 던질 짧은 질문 1개(40자 이내). 충분히 분명하면 빈 문자열 "".',
       '',
-      '[만들 것]',
-      '- memoTitle: 이번에 넣는 자료를 한 줄로 부르는 이름 (20자 이내)',
-      '- summary: 이 자료의 핵심을 1~2문장으로. 원문 표현과 수치를 살릴 것',
-      '- notes: 1~3개의 지식 노트. 노트마다',
-      '  · title: 노트 제목 (20자 이내, 예: "청구 삭감 원인")',
-      '  · summary: 이 노트가 기억시킬 핵심을 1~2문장으로',
-      '  · keyPoints: 원문에 적힌 사실·수치·기준을 3~6개. 각 항목은 원문 표현을 살린 짧은 문장',
-      '  · sourceQuote: 근거가 된 원문 문장을 글자 그대로 복사 (원문에 없는 문장 금지)',
-      '- 수치·비율·금액은 원문의 값과 단위 그대로 쓰세요.',
+      '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
+      '{',
+      '  "categoryMode": "existing" 또는 "new",',
+      '  "categoryId": "고른 기존 카테고리 id, 새 카테고리면 \"\"",',
+      '  "title": "새 카테고리 이름(20자 이내), 기존이면 \"\"",',
+      '  "memoTitle": "이 자료를 부르는 이름(20자 이내)",',
+      '  "summary": "자료 핵심 1~2문장",',
+      '  "understoodSummary": "해석 2~3문장",',
+      '  "clarificationQuestion": "질문 또는 \"\"",',
+      '  "notes": [{"title": "노트 제목(20자 이내)", "summary": "노트 핵심 1~2문장", "keyPoints": ["원문 사실·수치 3~6개"], "sourceQuote": "그대로 복사한 원문 문장"}]',
+      '}',
+      '- 모든 값은 문자열, keyPoints는 문자열 배열. notes는 1~3개.',
       '',
       '[주제명(사용자 지정)] ' + (title || '(없음 — 메모에서 정할 것)'),
       '',
@@ -2571,68 +2591,52 @@
     ].join('\n');
   }
 
-  /* v2.0.0 전체 지식 교차 복습 — 저장된 노트에서 6~8문항을 매번 새로 만듭니다. */
-  var REVIEW_SCHEMA = {
-    type: 'OBJECT',
-    properties: {
-      items: {
-        type: 'ARRAY', items: {
-          type: 'OBJECT',
-          properties: {
-            noteId: { type: 'STRING' },
-            categoryId: { type: 'STRING' },
-            type: { type: 'STRING', enum: ['ox', 'mc', 'blank', 'scenario'] },
-            angle: { type: 'STRING' },
-            question: { type: 'STRING' },
-            options: { type: 'ARRAY', items: { type: 'STRING' } },
-            answer: { type: 'INTEGER' },
-            explanation: { type: 'STRING' },
-            sourceQuote: { type: 'STRING' }
-          },
-          required: ['noteId', 'categoryId', 'type', 'angle', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
-        }
-      }
-    },
-    required: ['items']
-  };
-
+  /* v2.0.0 전체 지식 교차 복습 — 저장된 노트에서 매번 새 문제를 만듭니다. (v2.2.2: 스키마 없이 프롬프트로 JSON 형식 지시) */
   function buildReviewPrompt(corpus, avoid, sources, count) {
     return [
-      '당신은 저장된 지식 전체를 매번 다른 각도로 되묻는 병원 경영 복습 출제자입니다. 아래 [내 지식 노트]에 있는 내용만으로 새 문제 세트를 만드세요.',
+      '저장된 지식 전체를 매번 다른 각도로 되묻는 병원 경영 복습 출제자입니다. 아래 [내 지식 노트]에 있는 내용만으로 새 문제 세트를 만드세요.',
       '',
       GROUNDING_RULES,
       '',
-      '[유형 — 네 가지를 고르게 섞으세요]',
-      '- "ox": 맞으면 O, 틀리면 X. options는 ["O","X"], answer는 0 또는 1.',
+      '[유형 — 네 가지를 고르게 섞기]',
+      '- "ox": options는 ["O","X"], answer는 0(맞음) 또는 1(틀림).',
       '- "mc": 보기 4개, answer는 0~3.',
-      '- "blank": 원문 문장에서 핵심 표현 하나를 ____로 비운 문장을 question에 넣으세요. 보기 4개 중 원문에 나온 표현을 고르게 하고 answer는 0~3.',
-      '- "scenario": "상황: …"으로 시작하는 실무 상황을 주고, 원문 기준으로 가장 알맞은 대응을 고르게 하세요. 보기 4개.',
+      '- "blank": 원문 문장의 핵심 표현 하나를 ____로 비운 문장을 question에. 보기 4개는 원문에 나온 표현으로, answer는 0~3.',
+      '- "scenario": "상황: …"으로 시작하는 실무 상황과 가장 알맞은 대응 고르기. 보기 4개.',
+      '[각도] 수치·기준 확인 / 원인과 결과 / 비교·대조 / 실무 상황 판단 — 문제마다 다르게, 이미 낸 문제와 같은 각도는 피하세요.',
       '',
-      '[질문 각도 — 네 가지를 섞고, 이미 낸 문제와 같은 각도는 피하세요]',
-      '수치·기준 확인 / 원인과 결과 / 비교·대조 / 실무 상황 판단',
+      '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
+      '{"items": [{"noteId": "근거 노트 id", "categoryId": "그 노트의 카테고리 id", "type": "ox|mc|blank|scenario", "angle": "각도(짧게)", "question": "문제", "options": ["보기1", "보기2"], "answer": 0, "explanation": "원문 근거 해설 1~2문장", "sourceQuote": "근거 노트의 원문 문장 그대로"}]}',
+      '- answer는 정답 보기의 0부터 시작하는 번호(정수). noteId·categoryId·sourceQuote는 아래 목록에서 정확히 복사하세요.',
       '',
-      '[이미 낸 문제 — 같은 질문을 다시 내지 마세요]',
+      '[이미 낸 문제 — 같은 질문 금지]',
       avoid,
       '',
-      '[근거 연결 — 매우 중요]',
-      '- 각 문제의 noteId에는 근거가 된 지식 노트의 id를 아래 목록에서 정확히 복사하세요.',
-      '- categoryId에는 그 노트가 속한 카테고리 id를 넣으세요.',
-      '- sourceQuote에는 근거 노트의 원문 문장을 글자 그대로 넣으세요.',
+      '[근거 노트 목록 — noteId | categoryId | 카테고리 · 노트]',
       sources.map(function (x) { return '- noteId: ' + x.id + ' | categoryId: ' + x.deckId + ' | ' + x.deckTitle + ' · ' + x.title; }).join('\n'),
       '',
-      '[분량] 정확히 ' + (count || REVIEW_COUNT_DEFAULT) + '문항. 유형(ox·mc·blank·scenario)과 카테고리를 골고루 섞고, 문제마다 각도를 다르게 하세요.',
+      '[분량] 정확히 ' + (count || REVIEW_COUNT_DEFAULT) + '문항. 유형과 카테고리를 골고루 섞으세요.',
       '',
       '[내 지식 노트]',
       corpus
     ].join('\n');
   }
 
+  /* v2.2.2: 스키마 없이 받은 응답이 코드블록·설명으로 감싸이거나 끝 쉼표·스마트 따움이 섮여도
+     한 번 더 다듬어 JSON으로 살립니다. 정말 JSON이 아니면 그대로 오류를 내 호출부가 안전하게 처리합니다. */
   function parseJsonLoose(text) {
     var t = String(text || '').trim();
     if (t.slice(0, 3) === '```') t = t.replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '');
     var s = t.indexOf('{'), e = t.lastIndexOf('}');
     if (s >= 0 && e > s) t = t.slice(s, e + 1);
-    return JSON.parse(t);
+    try { return JSON.parse(t); } catch (err) {
+      var fixed = t
+        .replace(/^\s*\/\/.*$/gm, '')
+        .replace(/,\s*([}\]])/g, '$1')
+        .replace(/[\u201C\u201D]/g, '"')
+        .replace(/[\u2018\u2019]/g, "'");
+      return JSON.parse(fixed);
+    }
   }
 
   function normalizeStudy(raw, memo, fallbackTitle) {
@@ -2737,7 +2741,9 @@
     return 'Gemini 요청에 실패했어요 (HTTP ' + status + '). ' + (msg || '');
   }
 
-  async function callGemini(prompt, schema, temperature, timeoutMs) {
+  /* v2.2.2: responseSchema(구조 강제)는 보내지 않습니다. Gemini가 스키마를 컴파일하며 응답을 늦추기 때문입니다.
+     대신 프롬프트에 JSON 형식을 짧게 명시하고 responseMimeType만 'application/json'으로 둡니다. */
+  async function callGemini(prompt, temperature, timeoutMs) {
     if (offlineMode()) throw new Error('외부 전송 차단 모드가 켜져 있어 AI 호출을 보내지 않았어요.');
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
     var aiMs = Number(timeoutMs) || AI_TIMEOUT_MS;   // v2.1.0: 문항이 많은 출제는 더 길게 기다립니다.
@@ -2747,8 +2753,7 @@
     function buildBody(model) {
       var gc = {
         temperature: temperature == null ? 0.4 : temperature,
-        responseMimeType: 'application/json',
-        responseSchema: schema
+        responseMimeType: 'application/json'
       };
       if (!noThinking && /^gemini-2\.5-flash/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };
       return { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: gc };
@@ -2874,7 +2879,7 @@
 
   /* v2.0.0 1단계: 한 번의 가벼운 호출로 카테고리 배정 + 요약 + 지식 노트(카드·퀴즈 없음) */
   async function studyMemo(memo, title) {
-    var raw = await callGemini(buildStudyPrompt(memo, title), STUDY_SCHEMA, 0.25);
+    var raw = await callGemini(buildStudyPrompt(memo, title), 0.25);
     return normalizeStudy(raw, memo, title);
   }
 
@@ -2919,7 +2924,7 @@
     }).join('\n\n');
     var avoid = recentQuestionList(scopeDeckId);
 
-    var raw = await callGemini(buildReviewPrompt(corpus, avoid, picked, want), REVIEW_SCHEMA, 0.95, reviewCountTimeout(want));
+    var raw = await callGemini(buildReviewPrompt(corpus, avoid, picked, want), 0.95, reviewCountTimeout(want));
     var items = normalizeReview(raw, picked, want);
     if (!items.length) throw new Error('저장된 지식과 연결되는 문제를 만들지 못했어요. 조금 뒤 다시 시도해 주세요.');
 
@@ -3060,9 +3065,19 @@
         var changed = candidates[i] !== settings.model;
         if (changed) setWorkingModel(candidates[i], false);
         refreshModelDom();
-        toast(changed
+        toast('연결 확인 중…');
+        /* v2.2.2: 모델 정보(GET)만으로는 실제 생성 경로를 알 수 없어, 가벼운 생성 호출로 한 번 더 확인합니다. */
+        var p = await probeGenerate(candidates[i]);
+        var head = changed
           ? '지원되는 모델(' + candidates[i] + ')로 자동 연결했어요'
-          : '연결됐어요 · ' + (r.display || candidates[i]));
+          : '연결됐어요 · ' + (r.display || candidates[i]);
+        if (p.ok) {
+          toast(head + ' · 생성 ' + p.seconds + '초');
+        } else if (p.timeout) {
+          toast(head + ' · 다만 생성 응답이 ' + Math.round(PROBE_TIMEOUT_MS / 1000) + '초를 넘겨요. 잠시 후 다시 확인해 주세요.', true);
+        } else {
+          toast('연결은 됐지만 생성 호출이 실패했어요. ' + ((p.error && p.error.message) || '잠시 후 다시 확인해 주세요.'), true);
+        }
         return;
       }
       lastErr = r.error;
@@ -4556,28 +4571,21 @@
   }
 
   /* ---------- AI로 정리 ---------- */
-  var HIST_SCHEMA = {
-    type: 'OBJECT',
-    properties: {
-      date: { type: 'STRING' },
-      tag: { type: 'STRING', enum: HOSP_TAG_KEYS },
-      summary: { type: 'STRING' }
-    },
-    required: ['date', 'tag', 'summary']
-  };
-
   function buildHistPrompt(hp, note) {
     var recent = histEntries(hp).slice(0, 3).map(function (en) {
       return '- ' + en.date + ' [' + en.tag + '] ' + String(en.body).replace(/\s+/g, ' ').slice(0, 120);
     }).join('\n') || '(없음)';
     return [
-      '당신은 병원 경영 컨설턴트가 클라이언트 병원마다 쌓는 "히스토리 기록"을 정리하는 도우미입니다. 사용자가 방금 적은 짧은 메모를 기록 카드로 정리하세요.',
+      '병원 경영 컨설턴트가 병원마다 쌓는 “히스토리 기록” 정리 도우미입니다. 방금 적은 짧은 메모를 기록 카드 하나로 정리하세요.',
       '',
       '[정리 규칙 — 지어내지 않기]',
-      '1. 메모에 적힌 내용만으로 정리하세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
-      '2. date: 메모에 날짜가 분명히 적혀 있으면 YYYY-MM-DD 형식으로. 없으면 오늘 날짜(' + today() + ')를 그대로 쓰세요.',
-      '3. tag: 다음 중 정확히 하나만 — ' + HOSP_TAG_KEYS.join(', ') + '. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 해야 할 일·요청 과제는 "과제", 나머지는 "기타".',
-      '4. summary: 메모의 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문의 표현과 수치를 그대로 살려 쓰세요.',
+      '1. 메모에 적힌 내용만 쓰세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
+      '2. date: 메모에 날짜가 분명히 있으면 YYYY-MM-DD, 없으면 오늘 날짜(' + today() + ') 그대로.',
+      '3. tag: ' + HOSP_TAG_KEYS.join(' / ') + ' 중 하나만. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 할 일·요청 과제는 "과제", 나머지는 "기타".',
+      '4. summary: 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현과 수치를 그대로 살려 쓰세요.',
+      '',
+      '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
+      '{"date": "YYYY-MM-DD", "tag": "' + HOSP_TAG_KEYS.join('|') + '", "summary": "2~4문장"}',
       '',
       '[병원]',
       '이름: ' + hp.name + (hp.dept ? ' / ' + hp.dept : '') + (hp.contact ? ' / 담당 ' + hp.contact : ''),
@@ -4605,7 +4613,7 @@
   }
 
   async function structureHistory(hp, note) {
-    var raw = await callGemini(buildHistPrompt(hp, note), HIST_SCHEMA, 0.3);
+    var raw = await callGemini(buildHistPrompt(hp, note), 0.3);
     return normalizeHist(raw, note);
   }
 
@@ -4677,23 +4685,6 @@
      확인 화면에서 병원 검색·선택(또는 새 병원명)과 내용을 고친 뒤 저장하면
      추가 AI 호출 없이 그 병원 타임라인에 쌓이고 병원 상세로 이동합니다.
      ============================================================ */
-  var HIST_ADD_SCHEMA = {
-    type: 'OBJECT',
-    properties: {
-      matchedHospitalId: { type: 'STRING' },
-      isNewHospital: { type: 'BOOLEAN' },
-      suggestedHospitalName: { type: 'STRING' },
-      suggestedHospitalRegion: { type: 'STRING' },
-      suggestedHospitalNote: { type: 'STRING' },
-      date: { type: 'STRING' },
-      kind: { type: 'STRING', enum: HOSP_TAG_KEYS },
-      title: { type: 'STRING' },
-      summary: { type: 'STRING' },
-      keyPoints: { type: 'ARRAY', items: { type: 'STRING' } }
-    },
-    required: ['matchedHospitalId', 'isNewHospital', 'suggestedHospitalName', 'date', 'kind', 'title', 'summary', 'keyPoints']
-  };
-
   function histNormDate(v) {
     var date = String(v || '').trim();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return today();
@@ -4720,22 +4711,25 @@
       hint = '\n[이미 정한 새 병원] ' + String(a.newName).trim() + ' — 목록에 없으니 isNewHospital은 true, suggestedHospitalName은 이 이름으로 쓰새요.';
     }
     return [
-      '당신은 병원 경영 컨설턴트의 현장 메모를 병원별 히스토리로 정리하는 도우미입니다.',
-      '사용자는 어느 병원에 대한 메모인지 정하지 않고 막 적은 메모를 그대로 붙여넣었습니다.',
-      '아래 [등록된 병원 목록]과 메모를 비교해 병원을 고르고, 한 건의 기록으로 정리하세요.',
+      '병원 경영 컨설턴트의 현장 메모를 병원별 히스토리로 정리하는 도우미입니다.',
+      '메모는 어느 병원에 대한 것인지 정하지 않고 막 적은 글입니다. [등록된 병원 목록]과 비교해 병원을 고르고, 한 건의 기록으로 정리하세요.',
       '',
       '[정리 규칙 — 메모에 없는 것은 만들지 않기]',
-      '1. 메모에 적힌 내용만으로 정리하세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
-      '2. matchedHospitalId: 메모의 병원명(또는 진료과·담당자 같은 단서)이 목록의 병원과 같은 곳이면 그 id를 글자 그대로. 확실하지 않으면 빈 문자열 "".',
-      '3. isNewHospital: 목록에 맞는 병원이 없을 때만 true. 맞는 병원이 있으면 false.',
-      '4. suggestedHospitalName: 신규 병원일 때만, 메모에 적힌 병원명을 그대로. 메모에 병원명이 없으면 빈 문자열로 두세요(추측해서 만들지 말 것). 기존 병원이면 빈 문자열.',
-      '5. suggestedHospitalRegion: 메모에 지역(예: 서울 강남, 경기 수원)이 있으면 그대로, 없으면 빈 문자열. 기존 병원이면 빈 문자열.',
-      '6. suggestedHospitalNote: 그 병원에 계속 기억할 한 줄(진료과·규모·담당자 등)이 메모에 있을 때만. 없으면 빈 문자열.',
-      '7. date: 메모에 날짜가 분명히 적혀 있으면 YYYY-MM-DD. 없으면 오늘 날짜(' + today() + ')를 그대로 쓰세요.',
-      '8. kind: 다음 중 정확히 하나만 — ' + HOSP_TAG_KEYS.join(', ') + '. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 해야 할 일·요청 과제는 "과제", 나머지는 "기타".',
-      '9. title: 이 기록을 한 눈에 알아볼 한국어 제목 20자 이내. 병원명을 반복하지 마세요.',
-      '10. summary: 메모의 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문의 표현과 수치를 그대로 살려 쓰세요.',
-      '11. keyPoints: 메모에서 바로 쓸 수 있는 사실을 2~5개, 각 60자 이내. 서로 다른 내용으로, 메모에 있는 것만.',
+      '1. 메모에 적힌 내용만 쓰세요. 메모에 없는 병원명·수치·인물·기관·일정·질환·법조문·시술을 새로 만들어 넣지 마세요.',
+      '2. matchedHospitalId: 메모의 병원명(또는 진료과·담당자 단서)이 목록의 병원과 같으면 그 id를 글자 그대로. 확실하지 않으면 "".',
+      '3. isNewHospital: 목록에 맞는 병원이 없을 때만 true.',
+      '4. suggestedHospitalName: 신규일 때만 메모에 적힌 병원명 그대로. 병원명이 없으면 ""(추측해서 만들지 말 것). 기존 병원이면 "".',
+      '5. suggestedHospitalRegion: 메모에 지역이 있으면 그대로, 없으면 "". 기존 병원이면 "".',
+      '6. suggestedHospitalNote: 그 병원에 계속 기억할 한 줄(진료과·규모·담당자)이 메모에 있을 때만, 없으면 "".',
+      '7. date: 메모에 날짜가 분명히 있으면 YYYY-MM-DD, 없으면 오늘 날짜(' + today() + ').',
+      '8. kind: ' + HOSP_TAG_KEYS.join(' / ') + ' 중 하나만. 방문·회의·논의는 "미팅", 문제·리스크·민원·지표 악화는 "이슈", 현황 점검·평가·확인은 "점검", 할 일·요청 과제는 "과제", 나머지는 "기타".',
+      '9. title: 한 눈에 알아볼 한국어 제목 20자 이내(병원명은 반복하지 않기).',
+      '10. summary: 핵심을 한국어 2~4문장으로. 누가·무엇을·왜·결과가 드러나게, 원문 표현과 수치를 그대로 살려 쓰세요.',
+      '11. keyPoints: 메모에서 바로 쓸 수 있는 서로 다른 사실 2~5개, 각 60자 이내.',
+      '',
+      '[출력 — 설명·코드블록 없이 아래 형식의 JSON 객체 하나만]',
+      '{"matchedHospitalId": "", "isNewHospital": false, "suggestedHospitalName": "", "suggestedHospitalRegion": "", "suggestedHospitalNote": "", "date": "YYYY-MM-DD", "kind": "' + HOSP_TAG_KEYS.join('|') + '", "title": "", "summary": "", "keyPoints": [""]}',
+      '- keyPoints는 문자열 배열, isNewHospital는 true/false. 모든 필드를 빠짐없이 넣으세요.',
       '',
       '[등록된 병원 목록 — id | 이름 | 진료과 | 지역]',
       hospMatchList(),
@@ -4786,7 +4780,7 @@
   }
 
   async function structureHistAdd(memo) {
-    var raw = await callGemini(buildHistAddPrompt(memo), HIST_ADD_SCHEMA, 0.25);
+    var raw = await callGemini(buildHistAddPrompt(memo), 0.25);
     return normalizeHistAdd(raw, memo);
   }
 

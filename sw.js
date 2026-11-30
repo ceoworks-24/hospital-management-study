@@ -1,6 +1,6 @@
 /* 병원경영스터디 서비스 워커
    GitHub Pages 하위 경로(/<repo>/)에서도 동작하도록 모든 경로를 상대 경로로 다룹니다. */
-const VERSION = 'hms-v2.2.1';
+const VERSION = 'hms-v2.2.2';
 const SHELL = [
   './',
   './index.html',

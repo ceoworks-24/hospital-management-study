@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""병원경영스터디 라이브 검증 v2.2.1 — Playwright(Chromium) 390×844 모바일 뷰포트.
+"""병원경영스터디 라이브 검증 v2.2.2 — Playwright(Chromium) 390×844 모바일 뷰포트.
 
 사용법:
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v2.2.1 — AI 타임아웃 자동 우회 · 속도 개선)
-- 기본 모델 gemini-2.5-flash-lite · 단일 시도 타임아웃 12초(15·20문항 20초) · 모델 순위 flash-lite → 2.0-flash → 2.5-flash
+검증 범위 (v2.2.2 — responseSchema 제거 · 간결 JSON 지시 · 타임아웃 25초)
+- 기본 모델 gemini-2.5-flash-lite · 단일 시도 타임아웃 25초(15·20문항 35초) · 모델 순위 flash-lite → 2.0-flash → 2.5-flash
+- AI 요청에 responseSchema 없음 · responseMimeType application/json · 프롬프트에 필드·타입·enum JSON 지시
+- 연결 테스트: GET 확인 + 가벼운 generateContent로 생성 경로·응답 시간(초) 표시
 - 첫 모델 응답 지연(AbortError) → 다음 빠른 모델(gemini-2.0-flash)로 자동 우회 성공 · "응답이 지연되어 빠른 모델" 안내 토스트
 - 모든 모델 지연 → 최대 3회 시도 후 한국어 안내 · 입력 화면 유지
 - 예전 기본 모델(gemini-2.5-flash)이 저장돼 있으면 앱을 열 때 더 빠른 기본 모델로 한 번만 이동 · 이전 모델은 목록에 유지
@@ -365,7 +367,7 @@ def handle_gemini(route):
         model = urllib.parse.unquote((re.search(r'/models/([^:?]+):generateContent', req.url) or [None, ''])[1])
         prompt, cfg = prompt_of(req.post_data)
         raw_calls.append({'model': model, 'config': cfg, 't': time.time()})
-        # v2.2.1 타임아웃 재현 — 지정한 모델(또는 전부)은 응답을 보류해 브라우저의 AbortError를 만듭니다.
+        # v2.2.1~2.2.2 타임아웃 재현 — 지정한 모델(또는 전부)은 응답을 보류해 브라우저의 AbortError를 만듭니다.
         if timeout_state['hang_all'] or model in timeout_state['hang_models']:
             hung.append(route)
             return
@@ -479,16 +481,23 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 2.2.1', '2.2.1' in pg.inner_text('.screen'))
+        check('버전 표시 2.2.2', '2.2.2' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
         pg.wait_for_timeout(300)
         st = state(pg)
         check('API 키 저장', st and st['hasKey'] is True)
         check('키는 localStorage에만', pg.evaluate("localStorage.getItem('hms.gemini.key')") == TEST_KEY)
+        raw_calls.clear()
         pg.click('[data-act="test-key"]')
-        pg.wait_for_timeout(700)
-        check('연결 테스트 성공(모킹)', '연결됐어요' in pg.inner_text('#toast'), pg.inner_text('#toast'))
+        pg.wait_for_function("() => /연결됐어요/.test(document.getElementById('toast').textContent || '')", timeout=15000)
+        toast_txt = pg.inner_text('#toast')
+        check('연결 테스트 성공(모킹)', '연결됐어요' in toast_txt, toast_txt)
+        # v2.2.2: GET 확인 뒤 가벼운 generateContent까지 보내 생성 경로와 응답 시간을 함께 확인
+        check('연결 테스트: 생성 호출 1회', len(raw_calls) == 1, [r['model'] for r in raw_calls])
+        check('연결 테스트: 응답 시간 표시', re.search(r'생성 \d+\.\d초', toast_txt) is not None, toast_txt)
+        check('연결 테스트: 생성 호출에 responseSchema 없음',
+              bool(raw_calls) and 'responseSchema' not in raw_calls[-1]['config'], raw_calls[-1]['config'] if raw_calls else None)
 
         # ---------- 3. 지식 추가: AI 1회 호출 ----------
         go_home(pg)
@@ -507,17 +516,13 @@ def main():
         check('AI 호출은 1회', len(captured) - before_calls == 1, len(captured) - before_calls)
 
         sprompt = captured[-1]['prompt']
-        sschema = captured[-1]['schema'] or {}
-        sprops = sschema.get('properties', {})
         sconf = captured[-1]['config']
-        check('프롬프트: 문제 생성 금지', '카드·퀴즈·O/X 문제를 만들지 마세요' in sprompt)
+        check('프롬프트: 문제 생성 금지', '카드·퀴즈·O/X 문제는 만들지 마세요' in sprompt)
         check('프롬프트: 기존 카테고리 목록 포함', '[기존 카테고리]' in sprompt)
         check('프롬프트: 원문 포함', '11월 4주 주간 운영회의 메모' in sprompt and '삭감률이 2.1%' in sprompt)
         check('프롬프트: 지식 노트 지시', 'keyPoints' in sprompt and 'sourceQuote' in sprompt)
-        check('스키마: 노트 필드만', set(sprops.keys()) == {'categoryMode', 'categoryId', 'title', 'memoTitle', 'summary',
-                                                       'understoodSummary', 'clarificationQuestion', 'notes'}, list(sprops.keys()))
-        check('스키마: 카드·퀴즈 없음', 'cards' not in sprops and 'quizzes' not in sprops)
-        check('스키마: notes에 keyPoints 필수', 'keyPoints' in (sschema.get('properties', {}).get('notes', {}).get('items', {}).get('required') or []))
+        check('프롬프트: JSON 형식 지시', '"categoryMode"' in sprompt and '"notes"' in sprompt and 'JSON' in sprompt)
+        check('스키마 제거: responseSchema 미전송', 'responseSchema' not in sconf, sconf)
         check('thinkingBudget 0 전송(2.5 Flash)', sconf.get('thinkingConfig', {}).get('thinkingBudget') == 0, sconf.get('thinkingConfig'))
         check('JSON 응답 모드', sconf.get('responseMimeType') == 'application/json')
 
@@ -666,7 +671,7 @@ def main():
               doc_dl.suggested_filename)
         doc_text = open(doc_dl.path(), encoding='utf-8').read()
         check('.doc: Word HTML 형식', '<html' in doc_text and 'urn:schemas-microsoft-com:office:word' in doc_text)
-        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.1' in doc_text and '카테고리 2개' in doc_text)
+        check('.doc: 생성일·버전·수 요약', '생성일' in doc_text and '앱 버전 2.2.2' in doc_text and '카테고리 2개' in doc_text)
         deck_titles = [d['title'] for d in db_of(pg)['decks']]
         check('.doc: 카테고리 제목(h2)', len(deck_titles) == 2 and all(('<h2>' + t + '</h2>') in doc_text for t in deck_titles), deck_titles)
         check('.doc: 노트 제목(h3)', '수정된 지식 노트' in doc_text)
@@ -706,14 +711,12 @@ def main():
         check('복습 문제 10개(기본값)', st and st['session']['total'] == 10, st and st['session']['total'])
         check('복습 AI 호출 1회', len(captured) - before_review == 1, len(captured) - before_review)
         rprompt = captured[-1]['prompt']
-        rschema = captured[-1]['schema'] or {}
-        rprops = rschema.get('properties', {}).get('items', {}).get('items', {}).get('properties', {})
         check('복습 프롬프트: 내 지식 노트', '[내 지식 노트]' in rprompt)
         check('복습 프롬프트: 노트 id 연결 지시', 'noteId' in rprompt and 'categoryId' in rprompt)
         check('복습 프롬프트: 10문항 지시', '정확히 10문항' in rprompt, rprompt[rprompt.find('[분량]'):rprompt.find('[분량]') + 60])
         check('복습 프롬프트: 기존 노트 내용 포함', '손익·청구 점검' in rprompt or '12월 첫 주 점검' in rprompt, rprompt[:120])
-        check('복습 스키마: noteId 필수', 'noteId' in (rschema.get('properties', {}).get('items', {}).get('items', {}).get('required') or []))
-        check('복습 스키마: 네 유형', set(rprops.get('type', {}).get('enum', [])) == {'ox', 'mc', 'blank', 'scenario'}, rprops.get('type'))
+        check('복습 프롬프트: JSON 형식 지시', '"items"' in rprompt and 'ox|mc|blank|scenario' in rprompt)
+        check('복습: responseSchema 미전송', 'responseSchema' not in captured[-1]['config'], captured[-1]['config'])
         db = db_of(pg)
         allq = [q for d in db['decks'] for q in d['quizzes']]
         check('복습 문제 저장(origin review)', allq and all(q['origin'] == 'review' for q in allq), [q.get('origin') for q in allq][:3])
@@ -782,7 +785,7 @@ def main():
         all_quiz = sum(len(d['quizzes']) for d in db_of(pg)['decks'])
         check('20문제: 저장된 문제 20개', all_quiz >= 20, all_quiz)
 
-        # 15·20문항은 타임아웃을 20초로 늘려 짧은 AI 타임아웃에서도 완주 (v2.2.1)
+        # 15·20문항은 타임아웃을 35초로 늘려 짧은 AI 타임아웃에서도 완주 (v2.2.2)
         pg.evaluate('() => window.HMS.setAiTimeout(700)')
         timeout_state['hang_all'] = True   # 모든 모델 지연 → 3회 시도 후 중단
         raw_calls.clear()
@@ -806,11 +809,11 @@ def main():
         pg.click('[data-act="start-review-all"]')
         pg.wait_for_function("() => window.HMS.getState().view === 'study'", timeout=30000)
         st = state(pg)
-        check('20문제: 20초 타임아웃으로 완주', st and st['session'] and st['session']['total'] == 20, st and st['session'])
+        check('20문제: 35초 타임아웃으로 완주', st and st['session'] and st['session']['total'] == 20, st and st['session'])
         pg.click('.appbar [data-act="exit-session"]')
         pg.wait_for_timeout(300)
         timeout_state['delay'] = 0
-        pg.evaluate('() => window.HMS.setAiTimeout(12000)')
+        pg.evaluate('() => window.HMS.setAiTimeout(25000)')
         pg.wait_for_timeout(2200)
 
         # 새로고침 후에도 선택값 유지
@@ -864,10 +867,10 @@ def main():
         check('thinkingConfig 거절 후 정상 확인 화면', (state(pg) or {}).get('addStage') == 'confirm')
         timeout_state['reject_thinking'] = False
 
-        # ---------- 8. v2.2.1 기본 모델·타임아웃·빠른 모델 순위 ----------
+        # ---------- 8. v2.2.2 기본 모델·타임아웃·빠른 모델 순위 ----------
         st = state(pg)
         check('기본 모델 2.5-flash-lite', (st or {}).get('model') == 'gemini-2.5-flash-lite', (st or {}).get('model'))
-        check('기본 타임아웃 12초', (st or {}).get('aiTimeout') == 12000, (st or {}).get('aiTimeout'))
+        check('기본 타임아웃 25초', (st or {}).get('aiTimeout') == 25000, (st or {}).get('aiTimeout'))
         check('모델 순위: flash-lite → 2.0-flash', ((st or {}).get('modelOptions') or [])[:2] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash'],
               ((st or {}).get('modelOptions') or [])[:4])
         check('모델 순위: 다음은 2.5-flash', ((st or {}).get('modelOptions') or [])[:3] == ['gemini-2.5-flash-lite', 'gemini-2.0-flash', 'gemini-2.5-flash'],
@@ -921,7 +924,7 @@ def main():
         check('모두 지연: 최대 3회 시도', len(raw_calls) == 3, [r['model'] for r in raw_calls])
         check('모두 지연: 매번 다른 빠른 모델', len({r['model'] for r in raw_calls}) == len(raw_calls), [r['model'] for r in raw_calls])
         timeout_state['hang_all'] = False
-        pg.evaluate('() => window.HMS.setAiTimeout(12000)')
+        pg.evaluate('() => window.HMS.setAiTimeout(25000)')
         go_home(pg)
         pg.wait_for_timeout(1200)
 
@@ -1217,9 +1220,10 @@ def run_hospital_section(browser):
     pg.wait_for_selector('[data-act="hist-ai-save"]', timeout=15000)
     check('기록 AI 정리 호출 1회', len(captured) - before == 1, len(captured) - before)
     hprompt = captured[-1]['prompt']
-    hsprops = (captured[-1]['schema'] or {}).get('properties', {})
     check('기록 AI 프롬프트: 병원 정보', HOSP1 in hprompt)
-    check('기록 스키마: date·tag·summary', set(hsprops.keys()) == {'date', 'tag', 'summary'}, list(hsprops.keys()))
+    check('기록 프롬프트: date·tag·summary JSON 지시',
+          '"date"' in hprompt and '"tag"' in hprompt and '"summary"' in hprompt, hprompt[:80])
+    check('기록: responseSchema 미전송', 'responseSchema' not in captured[-1]['config'], captured[-1]['config'])
     pg.click('[data-act="hist-ai-save"]')
     pg.wait_for_timeout(400)
     check('기록 AI 저장', (state(pg) or {}).get('histories') == 2)
@@ -1289,19 +1293,17 @@ def run_histadd_section(browser):
     pg.wait_for_selector('[data-act="histadd-confirm-save"]', timeout=15000)
     check('막 메모 AI 정리 호출 1회', len(captured) - before == 1, len(captured) - before)
     hprompt = captured[-1]['prompt']
-    hsprops = (captured[-1]['schema'] or {}).get('properties', {})
     check('프롬프트: 등록된 병원 목록 포함', '[등록된 병원 목록' in hprompt and 'hosp-hanbit' in hprompt)
     check('프롬프트: 막 메모 원문 포함', '한빛정형외과 방문' in hprompt and '재활치료 삭감률 2.6%' in hprompt)
     check('프롬프트: 병원명 지어내기 금지', '새로 만들어 넣지 마세요' in hprompt and '추측해서 만들지 말 것' in hprompt and 'isNewHospital' in hprompt)
-    check('스키마: 병원 매칭·신규 필드',
-          {'matchedHospitalId', 'isNewHospital', 'suggestedHospitalName',
-           'suggestedHospitalRegion', 'suggestedHospitalNote'} <= set(hsprops.keys()), list(hsprops.keys()))
-    check('스키마: 날짜·구분·제목·요약·핵심 포인트',
-          {'date', 'kind', 'title', 'summary', 'keyPoints'} <= set(hsprops.keys()), list(hsprops.keys()))
-    check('스키마: 구분 enum 5종', hsprops.get('kind', {}).get('enum') == ['미팅', '이슈', '점검', '과제', '기타'],
-          hsprops.get('kind', {}).get('enum'))
-    check('스키마: 핵심 포인트 배열', (hsprops.get('keyPoints') or {}).get('type') == 'ARRAY',
-          hsprops.get('keyPoints'))
+    check('프롬프트: 병원 매칭·신규 필드 JSON 지시',
+          all(k in hprompt for k in ('"matchedHospitalId"', '"isNewHospital"', '"suggestedHospitalName"',
+                                     '"suggestedHospitalRegion"', '"suggestedHospitalNote"')), hprompt[:80])
+    check('프롬프트: 날짜·구분·제목·요약·핵심 포인트 필드',
+          all(k in hprompt for k in ('"date"', '"kind"', '"title"', '"summary"', '"keyPoints"')))
+    check('프롬프트: 구분 enum 5종', '미팅|이슈|점검|과제|기타' in hprompt, hprompt[:80])
+    check('프롬프트: 핵심 포인트 문자열 배열 지시', 'keyPoints는 문자열 배열' in hprompt)
+    check('막 메모: responseSchema 미전송', 'responseSchema' not in captured[-1]['config'], captured[-1]['config'])
     check('막 메모 thinkingBudget 0',
           (captured[-1]['config'].get('thinkingConfig') or {}).get('thinkingBudget') == 0,
           captured[-1]['config'].get('thinkingConfig'))
@@ -1527,7 +1529,7 @@ def run_pwa_section(browser):
     sw = pg.evaluate("async () => { const r = await navigator.serviceWorker.ready; return !!r.active; }")
     check('서비스 워커 활성', sw is True, sw)
     cache_names = pg.evaluate("async () => await caches.keys()")
-    check('서비스 워커 캐시 버전 hms-v2.2.1', any(c == 'hms-v2.2.1' for c in cache_names), cache_names)
+    check('서비스 워커 캐시 버전 hms-v2.2.2', any(c == 'hms-v2.2.2' for c in cache_names), cache_names)
     ctx.set_offline(True)
     pg.reload(wait_until='domcontentloaded')
     pg.wait_for_timeout(900)
@@ -1544,7 +1546,7 @@ def run_pwa_section(browser):
     dl.value.save_as(path)
     payload = json.load(open(path, encoding='utf-8'))
     check('평문 백업 data.decks', isinstance(payload.get('data', {}).get('decks'), list))
-    check('평문 백업 appVersion 2.2.1', payload.get('appVersion') == '2.2.1', payload.get('appVersion'))
+    check('평문 백업 appVersion 2.2.2', payload.get('appVersion') == '2.2.2', payload.get('appVersion'))
     check('PWA 구간 페이지 예외 0', len(errs) == 0, errs[:2])
     ctx.close()
 
