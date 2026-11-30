@@ -1,6 +1,19 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v2.0.0 (나만의 지식 허브 + 전체 지식 교차 복습)
+   - 지식 추가는 "지식만 쌓는" 흐름으로 가볍게: AI 호출 1번(가벼운 Flash 모델)으로 카테고리 배정 + 요약 + 지식 노트만 받고,
+     카드·퀴즈는 만들지 않습니다. 확인 화면에서 고친 뒤 [지식 허브에 저장]을 누르면 추가 AI 호출 없이 즉시 저장됩니다.
+     [AI 없이 그대로 저장]은 원문 메모만 골라 둔 카테고리에 바로 쌓습니다.
+   - 속도: fetch에 AbortController 타임아웃(기본 22초)을 걸어 5분씩 멈추지 않게 하고,
+     gemini-2.5-flash 계열에는 thinkingConfig.thinkingBudget = 0을 보내 긴 thinking 지연을 없앱니다(400으로 거절되면 자동으로 빼고 재시도).
+     503·429는 같은 모델 1회 재시도 후 다음 모델로 빠르게 우회합니다(요청당 최대 3회).
+   - 지식 탭 = 지식 허브: 카테고리별 지식 노트(요약·핵심 포인트·근거)를 검색·열람·수정·삭제·카테고리 이동.
+   - 복습 = 저장된 지식 전체(또는 카테고리)에서 매번 새롭게 교차 출제: 홈 [전체 지식 복습 시작]이
+     쌓인 노트를 샘플링해 6~8문항(OX·4지선다·빈칸·시나리오)을 만들고, 모든 문항에 noteId·sourceQuote로 내 지식을 연결합니다.
+     키가 없거나 외부 전송 차단 모드면 저장된 노트로 로컬 문제를 만들어 복습합니다.
+   - v1.6.0의 보안 4종·병원 탭 히스토리·안드로이드 뒤로가기·503 우회·기존 데이터/백업 호환은 그대로 유지합니다.
+
    v1.6.0 (503 우회 · 뒤로가기 · 지식 탭)
    - Gemini가 HTTP 503/429(일시 혼잡·과부하)를 돌려주면 같은 모델을 약 0.9초 뒤 한 번 더 시도하고,
      그래도 막히면 순위가 다음인 모델(gemini-2.5-flash-lite·gemini-2.0-flash·gemini-2.5-pro 등)로 자동 우회합니다(요청당 최대 4회).
@@ -50,7 +63,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.6.0';
+  var APP_VERSION = '2.0.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -195,12 +208,21 @@
   var settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false };
   var apiKey = '';
 
+  function normalizeNote(n) {
+    if (!n) return n;
+    n.lines = Array.isArray(n.lines) ? n.lines : [];
+    n.keyPoints = Array.isArray(n.keyPoints) ? n.keyPoints : [];
+    n.summary = String(n.summary || '');
+    n.title = String(n.title || '노트');
+    return n;
+  }
   function normalizeDeck(deck) {
     if (!deck) return deck;
     deck.notes = Array.isArray(deck.notes) ? deck.notes : [];
     deck.cards = Array.isArray(deck.cards) ? deck.cards : [];
     deck.quizzes = Array.isArray(deck.quizzes) ? deck.quizzes : [];
     deck.memos = Array.isArray(deck.memos) ? deck.memos : [];
+    deck.notes.forEach(normalizeNote);
     return deck;
   }
 
@@ -702,12 +724,69 @@
       parts.push('· 메모' + (m.title ? ' 「' + m.title + '」' : '') + '\n' + String(m.text || '').trim());
     });
     (deck.notes || []).forEach(function (n) {
-      parts.push('· 정리 노트 「' + n.title + '」\n' + (n.lines || []).join(' '));
+      parts.push('· 지식 노트 「' + n.title + '」' + (n.summary ? ' — ' + n.summary : '') + '\n' + noteLines(n).join(' '));
     });
     (deck.cards || []).forEach(function (c) {
       parts.push('· 내 카드 Q: ' + c.front + '\n  A: ' + c.back);
     });
     return parts.join('\n\n');
+  }
+  /* ---------- 지식 노트 공통 도우미 (v2.0.0) ---------- */
+  /* 핵심 포인트에 수치·기간이 있으면 그 토큰을 빈칸({{ }})으로 감싸 키워드 가리기에 씁니다. */
+  var NUM_TOKEN = /\d+(?:[.,]\d+)?\s*(?:%|억\s*원|만\s*원|천\s*원|원|배|일|개|명|건|곳|시간)/;
+  function autoBlankLine(text) {
+    var s = String(text == null ? '' : text);
+    if (!s || s.indexOf('{{') >= 0) return s;
+    var m = s.match(NUM_TOKEN);
+    if (!m) return s;
+    return s.replace(m[0], '{{' + m[0] + '}}');
+  }
+  function noteLines(note) {
+    if (!note) return [];
+    if (note.lines && note.lines.length) return note.lines;
+    return (note.keyPoints || []).map(autoBlankLine);
+  }
+  function allNotes() {
+    var out = [];
+    db.decks.forEach(function (d) {
+      (d.notes || []).forEach(function (n) { out.push({ deck: d, note: n }); });
+    });
+    return out;
+  }
+  function noteCount() { var n = 0; db.decks.forEach(function (d) { n += (d.notes || []).length; }); return n; }
+  function memoCount() { var n = 0; db.decks.forEach(function (d) { n += (d.memos || []).length; }); return n; }
+  function noteById(id) {
+    var found = null;
+    db.decks.forEach(function (d) {
+      if (found) return;
+      var n = (d.notes || []).filter(function (x) { return x.id === id; })[0];
+      if (n) found = { deck: d, note: n };
+    });
+    return found;
+  }
+  /* 복습 출제의 근거 단위 — 지식 노트를 우선하고, 노트 없이 메모만 있는 카테고리는 메모를 노트처럼 씁니다. */
+  function reviewSources(decks) {
+    var out = [];
+    (decks || []).forEach(function (d) {
+      (d.notes || []).forEach(function (n) {
+        out.push({
+          id: n.id, deckId: d.id, deckTitle: d.title, title: n.title,
+          body: [n.summary || ''].concat(noteLines(n).map(function (l) { return l.replace(/\{\{|\}\}/g, ''); })).filter(Boolean).join(' '),
+          quote: n.sourceQuote || ''
+        });
+      });
+      (d.memos || []).forEach(function (m) {
+        if ((d.notes || []).some(function (n) { return n.memoId === m.id; })) return;   // 노트로 정리된 메모는 노트로만 출제
+        var lines = splitLines(m.text || '').slice(0, 6);
+        if (!lines.length) return;
+        out.push({
+          id: m.id, deckId: d.id, deckTitle: d.title, title: m.title || '메모',
+          body: [m.summary || ''].concat(lines).filter(Boolean).join(' '),
+          quote: lines[0] || ''
+        });
+      });
+    });
+    return out;
   }
   function hasKnowledge() {
     return db.decks.some(function (d) {
@@ -723,7 +802,7 @@
       var noteTitles = (d.notes || []).slice(0, 4).map(function (n) { return n.title; }).filter(Boolean).join(', ');
       var recent = (d.memos || []).slice(-2).map(function (m) { return m.title || ''; }).filter(Boolean).join(', ');
       return '- id: ' + d.id + ' | 이름: ' + d.title +
-        ' | 메모 ' + (d.memos || []).length + '개 · 노트 ' + d.notes.length + '개 · 카드 ' + d.cards.length + '개 · 퀴즈 ' + d.quizzes.length + '개' +
+        ' | 노트 ' + (d.notes || []).length + '개 · 메모 ' + (d.memos || []).length + '개' +
         (noteTitles ? ' | 노트 주제: ' + noteTitles : '') +
         (recent ? ' | 최근 메모: ' + recent : '');
     }).join('\n');
@@ -763,8 +842,8 @@
   function blankAdd() {
     return {
       mode: 'ai', stage: 'form', text: '', title: '', memo: '', step: 0, error: '',
-      draft: null, targetSel: '__auto',
-      interp: null, interpText: '', interpCat: '__auto', interpNewTitle: '',
+      memoTitle: '', quickDeck: '__new',
+      interp: null, interpText: '', interpCat: '__auto', interpNewTitle: '', noteDraft: [],
       directDeck: '', directTitle: '', directFront: '', directBack: ''
     };
   }
@@ -776,6 +855,7 @@
     hosSearch: '',
     histTag: 'all',
     histSearch: '',
+    knowledgeSearch: '',
     hist: blankHist(),
     histEdit: null,
     histAi: null,
@@ -822,6 +902,7 @@
       gen: ui.gen ? clone(ui.gen) : null, edit: ui.edit ? clone(ui.edit) : null,
       histAi: ui.histAi ? clone(ui.histAi) : null, histEdit: ui.histEdit ? clone(ui.histEdit) : null,
       hist: clone(ui.hist), hosSearch: ui.hosSearch, histTag: ui.histTag, histSearch: ui.histSearch,
+      knowledgeSearch: ui.knowledgeSearch,
       modal: modalEl ? modalEl.innerHTML : ''
     };
   }
@@ -844,6 +925,7 @@
     ui.hosSearch = s.hosSearch || '';
     ui.histTag = s.histTag || 'all';
     ui.histSearch = s.histSearch || '';
+    ui.knowledgeSearch = s.knowledgeSearch || '';
     if (modalEl) modalEl.innerHTML = s.modal || '';
   }
 
@@ -986,7 +1068,7 @@
       '<div class="mono c' + ((deck.color != null ? deck.color : index) % 5) + '">' + pad(index + 1) + '</div>' +
       '<div class="info">' +
         '<p class="nm">' + esc(deck.title) + tag + '</p>' +
-        '<div class="meta">메모 ' + (deck.memos || []).length + ' · 노트 ' + deck.notes.length + ' · 카드 ' + deck.cards.length + ' · 퀴즈 ' + deck.quizzes.length + '</div>' +
+        '<div class="meta">지식 노트 <b>' + (deck.notes || []).length + '</b> · 메모 ' + (deck.memos || []).length + ' · 카드 ' + deck.cards.length + ' · 퀴즈 ' + deck.quizzes.length + '</div>' +
         '<span class="bar"><i style="width:' + m.pct + '%"></i></span>' +
       '</div>' +
       '<span class="due-pill' + (due ? '' : ' zero') + '">' + (due ? '오늘 ' + due : '대기 없음') + '</span>' +
@@ -994,20 +1076,34 @@
     '</button>';
   }
 
+  /* 지식 허브의 노트 한 줄 — 카테고리 · 제목 · 요약 · 포인트 수 */
+  function hubNoteRow(deck, note) {
+    var pts = noteLines(note).length;
+    var search = [deck.title, note.title, note.summary || '', (note.keyPoints || []).join(' '), note.sourceQuote || ''].join(' ').toLowerCase();
+    return '<button class="hub-note" data-act="open-note" data-deck="' + deck.id + '" data-id="' + esc(note.id) + '" data-search="' + esc(search) + '">' +
+      '<span class="hn-top"><span class="hn-cat">' + esc(deck.title) + '</span>' +
+        '<span class="hn-date">' + esc(dateLabel(String(note.createdAt || '').slice(0, 10))) + '</span></span>' +
+      '<span class="hn-t">' + esc(dispText(note.title)) + '</span>' +
+      (note.summary ? '<span class="hn-s">' + esc(dispText(note.summary)) + '</span>' : '') +
+      '<span class="hn-m">' + icon('note', 11) + ' 핵심 포인트 ' + pts + '개' + (note.sourceQuote ? ' · 내 메모 근거' : '') + '</span>' +
+    '</button>';
+  }
+
   function heroEmpty() {
     return '<section class="hero fade-in">' +
       '<div class="hero-top"><div style="flex:1;min-width:0">' +
-        '<div class="kicker">내 자료로만 공부</div>' +
-        '<p class="big">첫 메모를 넣어 주세요</p>' +
-        '<p class="desc">업무 메모·회의록을 붙여넣으면 AI가 내 자료에 적힌 내용만으로 노트와 문제를 만듭니다.</p>' +
+        '<div class="kicker">나만의 지식 허브</div>' +
+        '<p class="big">첫 지식 노트를 쌓아 보세요</p>' +
+        '<p class="desc">업무 메모를 붙여넣으면 AI가 카테고리에 정리해 지식 노트로 쌓습니다. 복습은 쌓인 지식 전체에서 매번 새 문제로 나옵니다.</p>' +
       '</div></div>' +
       '<button class="hero-btn" data-act="nav" data-view="add">' + icon('plus', 18) + '내 첫 업무 메모 추가하기</button>' +
-      '<div class="hero-sub"><span>' + icon('lock', 13) + ' 외부 지식·샘플 없이 내 자료만</span><span>' + icon('sparkles', 13) + ' 매번 새 각도로 출제</span></div>' +
+      '<div class="hero-sub"><span>' + icon('lock', 13) + ' 내 자료만</span><span>' + icon('sparkles', 13) + ' 전체 지식에서 교차 출제</span></div>' +
     '</section>';
   }
 
   function heroCard() {
     if (!db.decks.length) return heroEmpty();
+    var notes = noteCount();
     var due = dueItems().length;
     var done = todayStat().done;
     var total = due + done;
@@ -1018,9 +1114,9 @@
     return '<section class="hero fade-in">' +
       '<div class="hero-top">' +
         '<div style="flex:1;min-width:0">' +
-          '<div class="kicker">오늘의 교차학습</div>' +
-          '<p class="big">' + (due ? due + '개 대기' : '모두 끝냈어요') + '</p>' +
-          '<p class="desc">' + (due ? '내 노트에서 만든 문제를 유형 섞어서 한 번에' : '새 각도로 문제를 더 만들어 볼 수 있어요') + '</p>' +
+          '<div class="kicker">나만의 지식 허브</div>' +
+          '<p class="big">' + notes + '개 지식 노트</p>' +
+          '<p class="desc">' + db.decks.length + '개 카테고리에 쌓인 지식 전체에서 매번 새 문제로 교차 복습해요</p>' +
         '</div>' +
         '<div class="ring" aria-label="오늘 복습 진행률 ' + pct + '%">' +
           '<svg viewBox="0 0 74 74"><circle class="rg-bg" cx="37" cy="37" r="30"/>' +
@@ -1028,15 +1124,15 @@
           '<div class="rg-tx">' + done + '/' + total + '<small>' + pct + '%</small></div>' +
         '</div>' +
       '</div>' +
-      '<button class="hero-btn" data-act="' + (due ? 'start-mixed' : 'start-all') + '">' + icon('play', 18) + (due ? '오늘의 교차학습 시작' : '전체 항목 다시 풀기') + '</button>' +
+      '<button class="hero-btn" data-act="start-review-all">' + icon('sparkles', 18) + '전체 지식 복습 시작</button>' +
       '<div class="hero-tools">' +
-        '<button class="hero-tool" data-act="variant-all">' + icon('sparkles', 14) + '새 각도로 출제</button>' +
-        '<button class="hero-tool" data-act="start-types">' + icon('refresh', 14) + '유형 섞기</button>' +
+        '<button class="hero-tool" data-act="start-mixed">' + icon('play', 14) + '저장된 문제로 바로 복습</button>' +
+        '<button class="hero-tool" data-act="start-review-all">' + icon('refresh', 14) + '새 문제로 다시 출제</button>' +
       '</div>' +
       '<div class="hero-sub">' +
         '<span>' + icon('flame', 13) + ' ' + st + '일 연속</span>' +
         '<span>' + icon('target', 13) + ' 정답률 ' + acc.pct + '%</span>' +
-        '<span>' + icon('library', 13) + ' ' + db.decks.length + '개 카테고리</span>' +
+        '<span>' + icon('library', 13) + ' ' + memoCount() + '개 메모' + '</span>' +
       '</div>' +
     '</section>';
   }
@@ -1056,29 +1152,33 @@
     if (!db.decks.length) {
       h += '<div class="sec-head"><h3>시작하기</h3></div>' +
         '<div class="empty"><div class="ic">' + icon('note', 20) + '</div><b>아직 내 지식이 없어요</b>' +
-        '<span>업무 메모나 회의록을 그대로 붙여넣어 주세요. 그 안에 적힌 사실과 수치만으로 노트·카드·문제를 만듭니다. 기본 샘플은 넣지 않았어요.</span>' +
+        '<span>업무 메모나 회의록을 그대로 붙여넣어 주세요. AI가 카테고리에 지식 노트로 정리하고, 복습은 쌓인 지식 전체에서 나옵니다. 기본 샘플은 넣지 않았어요.</span>' +
         '<button class="btn primary" style="margin-top:14px" data-act="nav" data-view="add">내 첫 업무 메모 추가하기</button></div>' +
-        '<p class="muted" style="margin-top:12px">AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요. 키 없이도 직접 카드를 만들 수 있어요.</p>';
+        '<p class="muted" style="margin-top:12px">AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요. 키 없이도 원문 메모를 바로 저장할 수 있어요.</p>';
       return h;
     }
 
+    /* 최근 쌓인 지식 */
+    var recent = allNotes().sort(function (a, b) { return String((b.note.createdAt || '')).localeCompare(String(a.note.createdAt || '')); }).slice(0, 3);
+    h += '<div class="sec-head"><h3>최근 쌓인 지식</h3><button class="more" data-act="nav" data-view="library">지식 허브</button></div>';
+    if (recent.length) recent.forEach(function (x) { h += hubNoteRow(x.deck, x.note); });
+    else h += '<p class="muted">아직 지식 노트가 없어요. 직접 만든 카드·메모만 있거나, AI 없이 원문만 저장한 상태예요. 지식 추가로 노트를 쌓아 보세요.</p>';
+
+    /* 복습 대기 카테고리 */
     var dueDecks = db.decks.map(function (d, i) { return { deck: d, i: i, due: dueCountOf(d) }; })
       .filter(function (x) { return x.due > 0; })
       .sort(function (a, b) { return b.due - a.due; });
+    h += '<div class="sec-head"><h3>카테고리</h3><span class="muted">' + dueItems().length + '개 복습 대기</span></div>';
+    dueDecks.slice(0, 4).forEach(function (x) { h += deckRow(x.deck, x.i); });
+    if (!dueDecks.length) {
+      db.decks.slice(0, 3).forEach(function (d, i) { h += deckRow(d, i); });
+    }
 
-    h += '<div class="sec-head"><h3>바로 이어서</h3><button class="more" data-act="nav" data-view="library">지식 전체</button></div>' +
+    h += '<div class="sec-head"><h3>바로 하기</h3></div>' +
       '<div class="quick">' +
-        '<button class="tile" data-act="start-all-cards"><span class="ic">' + icon('cards', 17) + '</span><span class="t">플래시카드</span><span class="d">전체 카테고리 카드부터 빠르게</span></button>' +
+        '<button class="tile" data-act="add-knowledge"><span class="ic">' + icon('plus', 17) + '</span><span class="t">지식 추가</span><span class="d">메모를 지식 노트로 쌓기</span></button>' +
         '<button class="tile teal" data-act="start-weak"><span class="ic">' + icon('target', 17) + '</span><span class="t">약점 집중</span><span class="d">자주 틀린 항목만 모아서</span></button>' +
       '</div>';
-
-    h += '<div class="sec-head"><h3>복습 대기 카테고리</h3><span class="muted">' + dueItems().length + '개 항목</span></div>';
-    if (dueDecks.length) {
-      dueDecks.forEach(function (x) { h += deckRow(x.deck, x.i); });
-    } else {
-      h += '<div class="empty"><div class="ic">' + icon('check', 20) + '</div><b>오늘 복습은 모두 끝났어요</b><span>새 메모를 넣거나, 새 각도로 문제를 더 만들어 보세요.</span>' +
-        '<button class="btn ghost sm" style="margin-top:12px" data-act="variant-all">' + icon('sparkles', 15) + '새 각도로 출제</button></div>';
-    }
 
     h += '<div class="sec-head"><h3>최근 활동</h3></div>';
     if (db.log.length) {
@@ -1087,20 +1187,20 @@
         h += '<div class="act"><span class="dot"></span><span class="tx">' + activityText(e) + '</span><span class="tm">' + pad(d.getHours()) + ':' + pad(d.getMinutes()) + '</span></div>';
       });
     } else {
-      h += '<p class="muted">아직 학습 기록이 없어요. 위의 <b>오늘의 교차학습 시작</b>을 눌러 보세요.</p>';
+      h += '<p class="muted">아직 학습 기록이 없어요. 위의 <b>전체 지식 복습 시작</b>을 눌러 보세요.</p>';
     }
     return h;
   }
 
   /* ============================================================
-     지식 (예전 이름: 자료함)
+     지식 허브 (지식 탭)
      ============================================================ */
   function renderLibrary() {
-    var totalItems = allItems().length;
+    var notes = allNotes().length;
     var h = appbar({
       eyebrow: '내 지식',
-      title: '지식',
-      sub: db.decks.length + '개 카테고리 · ' + totalItems + '개 학습 항목',
+      title: '지식 허브',
+      sub: db.decks.length + '개 카테고리 · 지식 노트 ' + notes + '개 · 메모 ' + memoCount() + '개',
       actions: '<button class="iconbtn accent" data-act="nav" data-view="add" aria-label="지식 추가">' + icon('plus', 20) + '</button>'
     });
     h += '<button class="btn primary" style="margin-top:10px" data-act="add-knowledge">' + icon('plus', 17) + '지식 추가</button>';
@@ -1108,17 +1208,47 @@
       return h + '<div class="empty" style="margin-top:24px"><div class="ic">' + icon('library', 20) + '</div><b>아직 내 지식이 없어요</b><span>업무 메모나 회의록을 붙여넣어 첫 카테고리를 만들어 보세요.</span>' +
         '<button class="btn primary" style="margin-top:14px" data-act="add-knowledge">지식 추가하기</button></div>';
     }
+
+    h += '<div class="searchbar">' + icon('search', 17) +
+      '<input class="search-input" id="knowledgeSearch" type="search" autocomplete="off" placeholder="지식 노트 · 메모 검색" value="' + esc(ui.knowledgeSearch) + '">' +
+      '<span class="cnt" id="noteCount">' + notes + '</span></div>';
+
+    h += '<div class="sec-head"><h3>카테고리</h3><span class="muted">' + db.decks.length + '개</span></div>';
     db.decks.forEach(function (d, i) { h += deckRow(d, i); });
-    h += '<div class="sec-head"><h3>학습 팁</h3></div><p class="muted">메모를 추가하면 AI가 기존 카테고리를 먼저 보고 알맞은 곳에 지식 노트로 쌓습니다. <b>새 각도로 출제</b>를 누르면 축적된 내 노트에서 매번 다른 유형·각도의 문제를 새로 만듭니다.</p>';
+
+    h += '<div class="sec-head"><h3>지식 노트</h3><span class="muted" id="noteCountText">' + notes + '개</span></div>';
+    var all = allNotes().sort(function (a, b) { return String((b.note.createdAt || '')).localeCompare(String(a.note.createdAt || '')); });
+    if (!all.length) {
+      h += '<p class="muted">아직 지식 노트가 없어요. <b>지식 추가</b>에서 메모를 넣으면 AI가 노트로 정리해 이곳에 쌓습니다.</p>';
+    } else {
+      all.forEach(function (x) { h += hubNoteRow(x.deck, x.note); });
+    }
+    h += '<p class="muted" id="noteEmpty" style="margin-top:12px" hidden>조건에 맞는 지식 노트가 없어요.</p>';
+    h += '<div class="sec-head"><h3>지식 허브 안내</h3></div><p class="muted">노트를 누르면 그 카테고리로 가서 내용을 고치거나 복습할 수 있어요. 복습은 <b>전체 지식 복습 시작</b>에서 쌓인 노트 전체를 섞어 매번 새 문제로 나옵니다.</p>';
     return h;
   }
 
+  function applyKnowledgeFilter() {
+    var q = String(ui.knowledgeSearch || '').trim().toLowerCase();
+    var n = 0;
+    Array.prototype.forEach.call(document.querySelectorAll('.hub-note'), function (el) {
+      var show = !q || (el.getAttribute('data-search') || '').indexOf(q) >= 0;
+      el.hidden = !show;
+      if (show) n += 1;
+    });
+    var c = document.getElementById('noteCount');
+    if (c) c.textContent = String(n);
+    var ct = document.getElementById('noteCountText');
+    if (ct) ct.textContent = n + '개';
+    var e = document.getElementById('noteEmpty');
+    if (e) e.hidden = n > 0;
+  }
   /* ============================================================
      주제 상세
      ============================================================ */
   function countBlanks(note) {
     var n = 0;
-    (note.lines || []).forEach(function (l) { var m = String(l).match(/\{\{[^{}]+\}\}/g); n += m ? m.length : 0; });
+    noteLines(note).forEach(function (l) { var m = String(l).match(/\{\{[^{}]+\}\}/g); n += m ? m.length : 0; });
     return n;
   }
   function memoTitleOf(deck, memoId) {
@@ -1130,8 +1260,9 @@
     var html = '<article class="note' + (masked ? ' mask' : '') + '" data-note="' + esc(note.id) + '">' +
       '<h4><span class="no">' + icon('note', 11) + '</span>' + esc(dispText(note.title)) +
         (editable ? '<button class="ed-link" data-act="edit" data-kind="note" data-deck="' + esc(deckId) + '" data-id="' + esc(note.id) + '" aria-label="노트 수정">수정</button>' : '') +
-      '</h4><ul>';
-    (note.lines || []).forEach(function (line, li) {
+      '</h4>' +
+      (note.summary ? '<p class="nsummary">' + esc(dispText(note.summary)) + '</p>' : '') + '<ul>';
+    noteLines(note).forEach(function (line, li) {
       var idx = 0;
       var body = esc(dispText(line)).replace(/\{\{([^{}]+)\}\}/g, function (m, kw) {
         var bk = note.id + ':' + li + ':' + idx;
@@ -1143,7 +1274,8 @@
     html += '</ul>';
     html += sourceHTML(note.sourceQuote, '내 메모 근거');
     var blanks = countBlanks(note);
-    html += '<div class="note-foot">' + icon('key', 12) + ' 핵심 키워드 ' + blanks + '개 · 탭해서 하나씩 확인</div></article>';
+    html += '<div class="note-foot">' + icon('key', 12) + ' 핵심 키워드 ' + blanks + '개 · 탭해서 하나씩 확인' +
+      (note.keyPoints && note.keyPoints.length ? ' · 포인트 ' + note.keyPoints.length + '개' : '') + '</div></article>';
     return html;
   }
 
@@ -1198,9 +1330,18 @@
         '<p class="help">원문을 고치면 다음 “새 각도로 출제”부터 수정된 내용으로 문제를 만듭니다.</p></div>';
     } else if (e.kind === 'note') {
       body += editField('노트 제목', 'edTitle', item.title);
-      body += '<div class="field"><label for="edLines">노트 내용 <span style="color:var(--slate-400);font-weight:600">(한 줄에 한 문장, {{단어}}는 빈칸)</span></label>' +
-        '<textarea class="textarea" id="edLines" style="min-height:170px;font-size:12px">' + esc((item.lines || []).join('\n')) + '</textarea></div>';
+      body += '<div class="field"><label for="edSummary">노트 요약</label><textarea class="textarea" id="edSummary" style="min-height:64px;font-size:12px">' + esc(item.summary || '') + '</textarea></div>';
+      body += '<div class="field"><label for="edPoints">핵심 포인트 <span style="color:var(--slate-400);font-weight:600">(한 줄에 하나)</span></label>' +
+        '<textarea class="textarea" id="edPoints" style="min-height:110px;font-size:12px">' + esc((item.keyPoints || []).join('\n')) + '</textarea></div>';
+      body += '<div class="field"><label for="edLines">빈칸 학습 문장 <span style="color:var(--slate-400);font-weight:600">(한 줄에 한 문장, {{단어}}는 빈칸)</span></label>' +
+        '<textarea class="textarea" id="edLines" style="min-height:120px;font-size:12px">' + esc(noteLines(item).join('\n')) + '</textarea></div>';
       body += editField('근거 원문', 'edQuote', item.sourceQuote, { mark: '(선택)', placeholder: '근거가 된 내 메모 문장' });
+      if (db.decks.length > 1) {
+        body += '<div class="field"><label for="edMove">카테고리 이동</label><select class="select" id="edMove">' +
+          db.decks.map(function (dk) {
+            return '<option value="' + dk.id + '"' + (dk.id === deck.id ? ' selected' : '') + '>' + esc(dk.title) + '</option>';
+          }).join('') + '</select></div>';
+      }
     } else if (e.kind === 'card') {
       body += editField('질문 (앞면)', 'edFront', item.front);
       body += '<div class="field"><label for="edBack">답 (뒷면)</label><textarea class="textarea" id="edBack" style="min-height:100px;font-size:12px">' + esc(item.back || '') + '</textarea></div>';
@@ -1259,9 +1400,26 @@
       var lines = splitLines(v('edLines')).slice(0, 12);
       if (!lines.length) { toast('노트 내용을 한 줄 이상 입력해 주세요.', true); return; }
       item.title = v('edTitle').trim().slice(0, 60) || '노트';
+      item.summary = v('edSummary').trim().slice(0, 300);
+      item.keyPoints = splitLines(v('edPoints')).slice(0, 8);
       item.lines = lines;
       item.sourceQuote = v('edQuote').trim().slice(0, 400);
       item.updatedAt = nowIso();
+      var moveTo = v('edMove');
+      if (moveTo && moveTo !== deck.id && deckById(moveTo)) {
+        var target = deckById(moveTo);
+        deck.notes = deck.notes.filter(function (x) { return x.id !== item.id; });
+        delete db.srs['n:' + deck.id + ':' + item.id];
+        target.notes.push(item);
+        db.srs['n:' + target.id + ':' + item.id] = newSrs(today(), 0);
+        target.updatedAt = nowIso();
+        persist();
+        closeEdit();
+        ui.deckId = target.id;
+        render();
+        toast('노트를 「' + target.title + '」로 옮겼어요.');
+        return;
+      }
     } else if (e.kind === 'card') {
       var front = v('edFront').trim(), back = v('edBack').trim();
       if (!front || !back) { toast('질문과 답을 모두 입력해 주세요.', true); return; }
@@ -1340,28 +1498,30 @@
         (deck.source === 'ai' ? '<span class="tag ai">AI 정리</span>' : deck.source === 'manual' ? '<span class="tag manual">직접 입력</span>' : '<span class="tag">내 자료</span>') +
       '</div>' +
       '<div class="metrics">' +
-        '<div><div class="v">' + (deck.memos || []).length + '</div><div class="l">축적 메모</div></div>' +
-        '<div><div class="v">' + deck.cards.length + '</div><div class="l">카드</div></div>' +
+        '<div><div class="v">' + deck.notes.length + '</div><div class="l">지식 노트</div></div>' +
+        '<div><div class="v">' + (deck.memos || []).length + '</div><div class="l">메모</div></div>' +
         '<div><div class="v" style="color:var(--indigo)">' + due + '</div><div class="l">오늘 대기</div></div>' +
       '</div>' +
       '<div class="btn-row" style="margin-top:12px">' +
-        '<button class="btn primary" data-act="start-deck-mixed" data-deck="' + deck.id + '"' + (items.length ? '' : ' disabled') + '>' + icon('play', 16) + '학습 시작</button>' +
-        '<button class="btn ghost" data-act="variant-deck" data-deck="' + deck.id + '">' + icon('sparkles', 16) + '새 각도 출제</button>' +
+        '<button class="btn primary" data-act="start-review-deck" data-deck="' + deck.id + '"' + ((deck.notes || []).length || (deck.memos || []).length ? '' : ' disabled') + '>' + icon('sparkles', 16) + '이 카테고리 복습하기</button>' +
+        '<button class="btn ghost" data-act="start-deck-mixed" data-deck="' + deck.id + '"' + (items.length ? '' : ' disabled') + '>' + icon('play', 16) + '저장된 문제로 복습</button>' +
       '</div>' +
-      '<p class="help" style="margin-top:10px">노트 ' + deck.notes.length + '개 · 퀴즈 ' + deck.quizzes.length + '개 · 숙련도 ' + mastery.pct + '% (' + mastery.total + '개 항목 중 ' + mastery.done + '개를 장기 기억으로)</p>' +
+      '<p class="help" style="margin-top:10px">노트 ' + deck.notes.length + '개 · 메모 ' + (deck.memos || []).length + '개 · 카드 ' + deck.cards.length + '개 · 숙련도 ' + mastery.pct + '% (' + mastery.total + '개 항목 중 ' + mastery.done + '개를 장기 기억으로)</p>' +
+      '<p class="help">복습은 이 카테고리의 지식 노트에서 매번 새 문제로 출제합니다.</p>' +
     '</div>';
 
     h += '<div class="seg" role="tablist">' +
-      [['notes', '핵심 노트'], ['cards', '카드 ' + deck.cards.length], ['quiz', '퀴즈 ' + deck.quizzes.length], ['memos', '메모 ' + (deck.memos || []).length]].map(function (s) {
+      [['notes', '지식 노트 ' + deck.notes.length], ['memos', '메모 ' + (deck.memos || []).length], ['cards', '카드 ' + deck.cards.length], ['quiz', '퀴즈 ' + deck.quizzes.length]].map(function (s) {
         return '<button class="' + (ui.seg === s[0] ? 'on' : '') + '" data-act="seg" data-seg="' + s[0] + '">' + esc(s[1]) + '</button>';
       }).join('') + '</div>';
 
     if (ui.seg === 'notes') {
       h += '<div class="switch-row"><span class="sl">핵심 키워드 가리기</span>' +
         '<button class="switch" role="switch" aria-checked="' + (ui.mask ? 'true' : 'false') + '" data-act="toggle-mask" aria-label="키워드 가리기"></button></div>';
-      if (!deck.notes.length) h += '<p class="muted">이 카테고리에는 아직 정리된 노트가 없어요. 자료를 추가하면 여기에 쌓입니다.</p>';
+      if (!deck.notes.length) h += '<p class="muted">이 카테고리에는 아직 지식 노트가 없어요. 지식 추가로 메모를 넣으면 AI가 노트로 정리해 쌓습니다.</p>';
       deck.notes.forEach(function (n) { h += noteHTML(n, deck.id, ui.mask, true); });
       if (deck.notes.length) h += '<button class="btn ghost" data-act="reveal-all-note" style="margin-top:6px">' + icon('eye', 16) + '전체 키워드 보기</button>';
+      h += '<button class="btn ghost" style="margin-top:8px" data-act="add-knowledge">' + icon('plus', 16) + '이 허브에 지식 더 쌓기</button>';
       h += '<div style="height:6px"></div>';
     } else if (ui.seg === 'cards') {
       if (!deck.cards.length) h += '<p class="muted">카드가 없어요.</p>';
@@ -1376,7 +1536,7 @@
       deck.memos.forEach(function (m) { h += memoHTML(m, deck.id); });
       h += '<button class="btn ghost" style="margin-top:6px" data-act="nav" data-view="add">' + icon('plus', 16) + '메모 추가해서 쌓기</button>';
     } else {
-      if (!deck.quizzes.length) h += '<p class="muted">퀴즈가 없어요.</p>';
+      if (!deck.quizzes.length) h += '<p class="muted">퀴즈가 없어요. 위의 <b>이 카테고리 복습하기</b>를 누르면 지식 노트에서 새 문제를 만듭니다.</p>';
       deck.quizzes.forEach(function (q) {
         var qc = quizKind(q);
         var ql = qc === 'ox' ? 'O/X' : qc === 'blank' ? '빈칸' : qc === 'scenario' ? '시나리오' : '4지선다';
@@ -1392,13 +1552,13 @@
      자료 추가
      ============================================================ */
   function renderAdd() {
-    var h = appbar({ eyebrow: '새 지식', title: '지식 추가', sub: '메모·회의록을 내 카테고리에 쌓기', back: true, backAct: 'nav-back' });
+    var h = appbar({ eyebrow: '새 지식', title: '지식 추가', sub: '메모를 지식 허브에 쌓기', back: true, backAct: 'nav-back' });
     var a = ui.add;
 
     if (a.stage === 'form') {
       h += '<div class="method">' +
         '<button class="mcard' + (a.mode === 'ai' ? ' on' : '') + '" data-act="add-mode" data-mode="ai">' +
-          '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 정리해서 쌓기</span><span class="d">해석 확인 후 카테고리에 누적</span></button>' +
+          '<span class="ic">' + icon('sparkles', 17) + '</span><span class="t">AI로 정리해서 쌓기</span><span class="d">카테고리·지식 노트만 빠르게</span></button>' +
         '<button class="mcard' + (a.mode === 'direct' ? ' on' : '') + '" data-act="add-mode" data-mode="direct">' +
           '<span class="ic">' + icon('cards', 17) + '</span><span class="t">직접 만들기</span><span class="d">카드 한 장씩 바로 입력</span></button>' +
       '</div>';
@@ -1407,18 +1567,15 @@
     if (a.mode === 'direct') return h + renderDirectForm();
 
     if (offlineMode()) {
-      h += '<div class="note-box" style="border-color:var(--indigo-line);background:var(--indigo-soft);color:var(--indigo-dark)"><span class="ic">' + icon('shield', 16) + '</span><div><b>외부 전송 차단 모드</b>가 켜져 있어 AI 정리·출제 호출은 나가지 않습니다. <b>직접 만들기</b>로 카드를 직접 넣거나, 이미 저장된 노트·카드로 학습해 주세요.</div></div>';
-    }
-    if (!apiKey) {
-      h += '<div class="note-box"><span class="ic">' + icon('key', 16) + '</span><div>Gemini API 키가 아직 없어요. <b>설정</b>에서 키를 넣으면 메모를 내 카테고리에 정리해 쌓고, 새 각도로 문제를 만들 수 있습니다. 키 없이도 <b>직접 만들기</b>로 카드를 넣을 수 있어요.</div></div>' +
+      h += '<div class="note-box" style="border-color:var(--indigo-line);background:var(--indigo-soft);color:var(--indigo-dark)"><span class="ic">' + icon('shield', 16) + '</span><div><b>외부 전송 차단 모드</b>가 켜져 있어 AI 정리 호출은 나가지 않습니다. <b>AI 없이 그대로 저장</b>으로 원문 메모를 쌓거나, 저장된 지식으로 복습해 주세요.</div></div>';
+    } else if (!apiKey) {
+      h += '<div class="note-box"><span class="ic">' + icon('key', 16) + '</span><div>Gemini API 키가 아직 없어요. <b>설정</b>에서 키를 넣으면 메모를 카테고리에 지식 노트로 쌓고, 쌓인 지식 전체에서 문제를 만들 수 있습니다. 키 없이도 <b>AI 없이 그대로 저장</b>으로 원문 메모를 넣을 수 있어요.</div></div>' +
         '<button class="btn ghost sm" style="margin-top:10px" data-act="nav" data-view="settings">' + icon('key', 15) + '설정에서 API 키 등록</button>';
     }
 
     if (a.stage === 'form') h += renderAddForm();
     else if (a.stage === 'interpreting') h += renderInterpretLoading();
     else if (a.stage === 'confirm') h += renderConfirm();
-    else if (a.stage === 'loading') h += renderAddLoading();
-    else if (a.stage === 'preview') h += renderPreview();
     return h;
   }
 
@@ -1427,20 +1584,29 @@
     var h = '';
     h += '<div class="field" style="margin-top:16px"><label for="addTitle">새 카테고리 이름 <span style="color:var(--slate-400);font-weight:600">(비우면 AI가 정해요)</span></label>' +
       '<input class="input" id="addTitle" data-bind="title" placeholder="예: 12월 운영회의 손익 점검" value="' + esc(a.title) + '"></div>';
-    h += '<div class="field"><label for="addText">자료 내용</label>' +
+    h += '<div class="field"><label for="addText">메모 내용</label>' +
       '<textarea class="textarea" id="addText" data-bind="text" placeholder="회의록, 업무 메모, 교육 자료를 그대로 붙여넣으세요. .txt / .md 파일도 올릴 수 있어요.">' + esc(a.text) + '</textarea>' +
       '<p class="help"><span id="charCount">' + a.text.length + '</span>자 · 최소 30자 이상 권장</p></div>';
     h += '<button class="drop" data-act="pick-file"><span class="ic">' + icon('upload', 16) + '</span><span class="tx"><b>.txt / .md 파일 올리기</b>' + (a.memo ? esc(a.memo) : '텍스트 파일을 읽어 위 칸에 채웁니다') + '</span>' + icon('chevron', 16) + '</button>' +
       '<input type="file" id="fileInput" accept=".txt,.md,text/plain,text/markdown" hidden>';
 
+    h += '<div class="field"><label for="quickDeck">AI 없이 그대로 저장할 곳</label>' +
+      '<select class="select" id="quickDeck" data-bind="quickDeck">' +
+        '<option value="__new"' + (a.quickDeck === '__new' || !a.quickDeck ? ' selected' : '') + '>＋ 새 카테고리로 만들기</option>' +
+        db.decks.map(function (d) {
+          return '<option value="' + d.id + '"' + (a.quickDeck === d.id ? ' selected' : '') + '>' + esc(d.title) + '</option>';
+        }).join('') +
+      '</select></div>';
+
     h += '<div class="note-box" style="margin-top:14px"><span class="ic">' + icon('library', 16) + '</span><div>' +
-      (db.decks.length ? '지금까지 쌓은 카테고리 <b>' + db.decks.length + '개</b>를 AI가 먼저 보고, 알맞은 곳에 지식 노트로 쌓습니다. 맞는 곳이 없으면 새로 만듭니다.' : '첫 자료는 새 카테고리로 시작합니다.') +
-      '<br>짧거나 함축적인 메모도 <b>AI가 이해한 내용을 먼저 보여 주고</b>, 확인·수정한 뒤에 문제를 만듭니다.</div></div>';
+      (db.decks.length ? '지금까지 쌓은 카테고리 <b>' + db.decks.length + '개</b>를 AI가 먼저 보고 알맞은 곳에 지식 노트로 쌓습니다. 맞는 곳이 없으면 새로 만듭니다.' : '첫 자료는 새 카테고리로 시작합니다.') +
+      '<br>AI는 <b>카테고리·요약·지식 노트만</b> 만들고(카드·문제는 만들지 않음), 확인한 뒤 저장은 AI 없이 즉시 됩니다.</div></div>';
 
     var can = apiKey && a.text.trim().length >= 30;
     if (a.error) h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
     h += '<div class="sticky-cta"><button class="btn primary" data-act="extract"' + (can ? '' : ' disabled') + '>' + icon('sparkles', 17) + 'AI로 정리해 보기</button>' +
-      '<p class="help" style="text-align:center;margin-top:8px">' + (apiKey ? '먼저 AI가 메모를 어떻게 이해했는지 확인한 뒤, 문제를 만듭니다' : 'API 키를 등록하면 이 버튼이 활성화돼요') + '</p></div>';
+      '<button class="btn ghost" style="margin-top:8px" data-act="quick-save"' + (a.text.trim().length >= 5 ? '' : ' disabled') + '>' + icon('download', 16) + 'AI 없이 그대로 저장</button>' +
+      '<p class="help" style="text-align:center;margin-top:8px">' + (apiKey ? 'AI는 한 번만 호출하고, 저장은 추가 호출 없이 바로 됩니다' : 'API 키를 등록하면 AI 정리가 활성화돼요') + '</p></div>';
     return h;
   }
 
@@ -1462,14 +1628,25 @@
   }
 
   function renderInterpretLoading() {
-    var steps = ['메모 읽는 중', '의도와 맥락 풀어 보는 중', '내 카테고리와 맞춰 보는 중'];
+    var steps = ['메모 읽는 중', '내 카테고리와 맞춰 보는 중', '지식 노트로 정리하는 중'];
     var h = '<div class="steps">';
     steps.forEach(function (s, i) {
       var cls = i < ui.add.step ? 'done' : (i === ui.add.step ? 'run' : '');
       h += '<div class="step ' + cls + '"><span class="sd">' + (i < ui.add.step ? '✓' : '') + '</span>' + s + '</div>';
     });
-    h += '</div><p class="help" style="text-align:center;margin-top:12px">AI가 메모를 어떻게 이해했는지 먼저 정리하고 있어요. 보통 3~8초 걸립니다.</p>';
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">AI가 한 번만 호출되어 카테고리와 지식 노트를 정리합니다. 보통 2~6초, 늦어도 22초 안에 끝납니다.</p>';
     return h;
+  }
+
+  function noteDraftHtml(n, i) {
+    return '<div class="note-draft prev-item" style="display:block" data-note-draft="' + i + '">' +
+      '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
+        '<input class="input" style="padding:7px 9px;font-size:12px;font-weight:700" data-n="' + i + '.title" value="' + esc(n.title) + '" aria-label="노트 제목">' +
+      '</div>' +
+      '<textarea class="textarea" style="min-height:52px;font-size:11.5px" data-n="' + i + '.summary" aria-label="노트 요약" placeholder="노트 요약">' + esc(n.summary || '') + '</textarea>' +
+      '<textarea class="textarea" style="min-height:92px;font-size:11.5px;margin-top:6px" data-n="' + i + '.keyPoints" aria-label="핵심 포인트">' + esc((n.keyPoints || []).join('\n')) + '</textarea>' +
+      '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-n="' + i + '.sourceQuote" value="' + esc(n.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="노트 근거">' +
+    '</div>';
   }
 
   function renderConfirm() {
@@ -1480,13 +1657,13 @@
     if (sel !== '__auto' && sel !== '__new' && !deckById(sel)) sel = '__auto';
     var autoLabel = rec ? 'AI 추천 · 「' + rec.title + '」에 넣기' : 'AI 추천 · 새 카테고리로 만들기';
 
-    var h = '<div class="flow"><span class="fs done">메모 입력</span><span class="fa">→</span><span class="fs on">의도 확인</span><span class="fa">→</span><span class="fs">문제 만들기</span></div>';
-    h += '<div class="confirm-head"><span class="kicker">1단계 · AI 해석 확인</span><h2>AI가 이렇게 이해했어요</h2>' +
-      '<p>맞는지 확인해 주세요. 틀렸거나 빠진 맥락은 아래에서 바로 고치면, 고친 내용으로 문제를 만듭니다.</p></div>';
+    var h = '<div class="flow"><span class="fs done">지식 입력</span><span class="fa">→</span><span class="fs on">확인 후 저장</span></div>';
+    h += '<div class="confirm-head"><span class="kicker">AI 정리 확인</span><h2>AI가 이렇게 정리했어요</h2>' +
+      '<p>카테고리와 지식 노트를 확인·수정한 뒤 저장하세요. 저장은 추가 AI 호출 없이 바로 됩니다.</p></div>';
 
     if (a.error) h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(a.error) + '</div></div>';
 
-    h += '<div class="field"><label for="interpCat">추천 카테고리 <span style="color:var(--slate-400);font-weight:600">(바꿀 수 있어요)</span></label>' +
+    h += '<div class="field"><label for="interpCat">저장할 카테고리 <span style="color:var(--slate-400);font-weight:600">(바꿀 수 있어요)</span></label>' +
       '<select class="select" id="interpCat" data-i="cat">' +
         '<option value="__auto"' + (sel === '__auto' ? ' selected' : '') + '>' + esc(autoLabel) + '</option>' +
         db.decks.map(function (dk) {
@@ -1502,8 +1679,11 @@
         '<input class="input" id="interpNewTitle" data-i="newTitle" value="' + esc(a.interpNewTitle || '') + '" placeholder="예: 병동 운영 효율"></div>';
     }
 
+    h += '<div class="field"><label for="interpMemoTitle">이 메모의 이름</label>' +
+      '<input class="input" id="interpMemoTitle" data-i="memoTitle" value="' + esc(a.memoTitle || '') + '"></div>';
+
     h += '<div class="field"><label for="interpSummary">AI가 이해한 내용 <span style="color:var(--slate-400);font-weight:600">(직접 고칠 수 있어요)</span></label>' +
-      '<textarea class="textarea" id="interpSummary" data-i="summary" style="min-height:140px">' + esc(a.interpText || '') + '</textarea>' +
+      '<textarea class="textarea" id="interpSummary" data-i="summary" style="min-height:120px">' + esc(a.interpText || '') + '</textarea>' +
       '<p class="help">틀린 해석은 지우고, 빠진 맥락은 덧붙여 주세요. <b>[확인 필요: …]</b> 표시는 AI가 확신하지 못한 부분이에요.</p></div>';
 
     if (d.clarificationQuestion) {
@@ -1512,152 +1692,39 @@
         '<span class="hint">답이나 보충할 내용은 위 「AI가 이해한 내용」 칸에 이어서 적어 주세요.</span></div></div>';
     }
 
+    h += '<div class="sec-head"><h3>지식 노트 ' + a.noteDraft.length + '개</h3><span class="muted">수정 가능</span></div>';
+    a.noteDraft.forEach(function (n, i) { h += noteDraftHtml(n, i); });
+    h += '<p class="help">핵심 포인트는 한 줄에 하나씩 적어 주세요. 수치가 든 문장은 복습 때 빈칸으로 나옵니다.</p>';
+
     h += '<details class="orig"><summary>원문 메모 보기</summary><pre>' + esc(a.text) + '</pre></details>';
 
     var canGo = String(a.interpText || '').trim().length >= 5 && (sel !== '__new' || String(a.interpNewTitle || '').trim().length > 0);
-    h += '<div class="confirm-cta"><button class="btn primary" data-act="confirm-go"' + (canGo ? '' : ' disabled') + '>' + icon('check', 17) + '이 내용 맞아요 · 문제 만들기</button>' +
+    h += '<div class="confirm-cta"><button class="btn primary" data-act="save-knowledge"' + (canGo ? '' : ' disabled') + '>' + icon('check', 17) + '지식 허브에 저장</button>' +
       '<button class="btn ghost sm" data-act="interp-back">' + icon('back', 15) + '다시 입력</button></div>';
     return h;
   }
 
-  function renderAddLoading() {
-    var steps = ['자료 읽는 중', '내 카테고리와 맞춰 보는 중', '핵심 노트·문제 만드는 중'];
-    var h = '<div class="steps">';
-    steps.forEach(function (s, i) {
-      var cls = i < ui.add.step ? 'done' : (i === ui.add.step ? 'run' : '');
-      h += '<div class="step ' + cls + '"><span class="sd">' + (i < ui.add.step ? '✓' : '') + '</span>' + s + '</div>';
-    });
-    h += '</div><p class="help" style="text-align:center;margin-top:12px">Gemini가 내 자료를 구조화하고 있어요. 보통 5~15초 걸립니다.</p>';
-    return h;
-  }
-
-  function previewGroup(title, count, body) {
-    return '<div class="prev-group"><div class="gh">' + title + '<span>' + count + '개</span></div>' + body + '</div>';
-  }
-
-  function resolveTargetDeck() {
-    var a = ui.add, d = a.draft;
-    if (!d) return null;
-    if (a.targetSel && a.targetSel !== '__auto' && a.targetSel !== '__new') return deckById(a.targetSel);
-    if (a.targetSel === '__new') return null;
-    if (d.categoryMode === 'existing' && d.categoryId) return deckById(d.categoryId);
-    return null;
-  }
-
-  function renderPreview() {
-    var d = ui.add.draft;
-    if (!d) return '';
-    var a = ui.add;
-    var rec = (d.categoryMode === 'existing' && d.categoryId) ? deckById(d.categoryId) : null;
-    var target = resolveTargetDeck();
-    var willCreate = !target;
-    var h = '<div class="preview">';
-
-    h += '<div class="field"><label for="targetSel">어디에 쌓을까요</label>' +
-      '<select class="select" id="targetSel" data-bind="targetSel">' +
-        '<option value="__auto"' + (a.targetSel === '__auto' || !a.targetSel ? ' selected' : '') + '>AI 추천 · ' + esc(rec ? '「' + rec.title + '」에 쌓기' : '새 카테고리로 만들기') + '</option>' +
-        db.decks.map(function (dk) {
-          return '<option value="' + dk.id + '"' + (a.targetSel === dk.id ? ' selected' : '') + '>' + esc(dk.title) + '</option>';
-        }).join('') +
-        '<option value="__new"' + (a.targetSel === '__new' ? ' selected' : '') + '>＋ 새 카테고리로 만들기</option>' +
-      '</select></div>';
-
-    if (willCreate) {
-      h += '<div class="field"><label for="prevTitle">새 카테고리 이름</label><input class="input" id="prevTitle" data-p="title" value="' + esc(d.title) + '"></div>';
-    } else {
-      h += '<p class="help" style="margin:-4px 0 12px">「' + esc(target.title) + '」에 메모 ' + ((target.memos || []).length + 1) + '번째로 쌓입니다. 기존 학습 진도는 그대로예요.</p>';
-    }
-    h += '<div class="field"><label for="prevMemoTitle">이 메모의 이름</label><input class="input" id="prevMemoTitle" data-p="memoTitle" value="' + esc(d.memoTitle || '') + '"></div>';
-    h += '<div class="field"><label for="prevSummary">한 줄 정리</label><textarea class="textarea" id="prevSummary" data-p="summary" style="min-height:70px;font-size:12px">' + esc(d.summary || '') + '</textarea></div>';
-
-    h += '<div class="sum">' +
-      '<div><div class="v">' + d.notes.length + '</div><div class="l">핵심 노트</div></div>' +
-      '<div><div class="v">' + d.cards.length + '</div><div class="l">플래시카드</div></div>' +
-      '<div><div class="v">' + d.quizzes.length + '</div><div class="l">퀴즈</div></div>' +
-    '</div>';
-    h += '<p class="help" style="margin-bottom:12px">미리보기에서 바로 고칠 수 있어요. 노트는 <b>{{단어}}</b>로 감싸면 빈칸이 됩니다. “내 메모 근거”는 원문에서 그대로 가져온 문장이에요.</p>';
-
-    var notesBody = '';
-    d.notes.forEach(function (n, i) {
-      notesBody += '<div class="prev-item" style="display:block">' +
-        '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
-          '<input class="input" style="padding:7px 9px;font-size:12px;font-weight:700" data-p="notes.' + i + '.title" value="' + esc(n.title) + '" aria-label="노트 제목">' +
-          '<button class="iconbtn plain" data-act="prev-del" data-group="notes" data-idx="' + i + '" aria-label="노트 삭제">' + icon('x', 15) + '</button>' +
-        '</div>' +
-        '<textarea class="textarea" style="min-height:74px;font-size:12px" data-p="notes.' + i + '.lines" aria-label="노트 내용">' + esc((n.lines || []).join('\n')) + '</textarea>' +
-        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="notes.' + i + '.sourceQuote" value="' + esc(n.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="노트 근거">' +
-      '</div>';
-    });
-    h += previewGroup('핵심 노트', d.notes.length, notesBody || '<div class="prev-item"><span>노트 없음</span></div>');
-
-    var cardsBody = '';
-    d.cards.forEach(function (c, i) {
-      cardsBody += '<div class="prev-item" style="display:block">' +
-        '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
-          '<input class="input" style="padding:7px 9px;font-size:12px" data-p="cards.' + i + '.front" value="' + esc(c.front) + '" placeholder="질문" aria-label="카드 질문">' +
-          '<button class="iconbtn plain" data-act="prev-del" data-group="cards" data-idx="' + i + '" aria-label="카드 삭제">' + icon('x', 15) + '</button>' +
-        '</div>' +
-        '<input class="input" style="padding:7px 9px;font-size:12px;color:var(--slate-600)" data-p="cards.' + i + '.back" value="' + esc(c.back) + '" placeholder="답" aria-label="카드 답">' +
-        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="cards.' + i + '.sourceQuote" value="' + esc(c.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="카드 근거">' +
-      '</div>';
-    });
-    h += previewGroup('플래시카드', d.cards.length, cardsBody || '<div class="prev-item"><span>카드 없음</span></div>');
-
-    var quizBody = '';
-    d.quizzes.forEach(function (q, i) {
-      var qc = quizKind(q);
-      var isOx = qc === 'ox';
-      var cls = isOx ? 'ox' : (qc === 'scenario' ? 'scenario' : 'mc');
-      var lab = isOx ? 'O/X' : (qc === 'scenario' ? '시나리오' : '4지선다');
-      quizBody += '<div class="prev-item" style="display:block">' +
-        '<div style="display:flex;gap:6px;align-items:center;margin-bottom:6px">' +
-          '<span class="qtype ' + cls + '">' + lab + '</span>' +
-          '<button class="iconbtn plain" style="margin-left:auto" data-act="prev-del" data-group="quizzes" data-idx="' + i + '" aria-label="퀴즈 삭제">' + icon('x', 15) + '</button>' +
-        '</div>' +
-        '<input class="input" style="padding:7px 9px;font-size:12px;margin-bottom:6px" data-p="quizzes.' + i + '.q" value="' + esc(q.q) + '" aria-label="퀴즈 문제">';
-      if (isOx) {
-        quizBody += '<div style="font-size:11.5px;color:var(--slate-500);font-weight:650;margin-bottom:6px">정답: ' +
-          '<select class="select" style="width:auto;padding:5px 26px 5px 8px;font-size:11.5px;display:inline-block" data-p="quizzes.' + i + '.answer" aria-label="O/X 정답">' +
-          '<option value="0"' + (q.answer === 0 ? ' selected' : '') + '>O</option><option value="1"' + (q.answer === 1 ? ' selected' : '') + '>X</option></select></div>';
-      } else {
-        (q.options || []).forEach(function (o, oi) {
-          quizBody += '<div style="display:flex;gap:6px;align-items:center;margin-bottom:5px">' +
-            '<input type="radio" name="ans-' + i + '" data-act="set-answer" data-qi="' + i + '" data-oi="' + oi + '"' + (q.answer === oi ? ' checked' : '') + ' aria-label="정답 ' + (oi + 1) + '번">' +
-            '<input class="input" style="padding:6px 9px;font-size:11.5px" data-p="quizzes.' + i + '.options.' + oi + '" value="' + esc(o) + '" aria-label="보기 ' + (oi + 1) + '">' +
-          '</div>';
-        });
-      }
-      quizBody += '<input class="input" style="padding:7px 9px;font-size:11.5px;margin-top:4px;color:var(--slate-500)" data-p="quizzes.' + i + '.explain" value="' + esc(q.explain || '') + '" placeholder="해설" aria-label="해설">' +
-        '<input class="input" style="padding:7px 9px;font-size:11px;margin-top:6px;color:var(--slate-500)" data-p="quizzes.' + i + '.sourceQuote" value="' + esc(q.sourceQuote || '') + '" placeholder="근거 원문 문장" aria-label="퀴즈 근거">' +
-      '</div>';
-    });
-    h += previewGroup('퀴즈', d.quizzes.length, quizBody || '<div class="prev-item"><span>퀴즈 없음</span></div>');
-
-    h += '<div class="btn-row"><button class="btn ghost" data-act="restart-gen">' + icon('refresh', 16) + '다시 만들기</button>' +
-      '<button class="btn primary" data-act="save-preview">' + icon('check', 16) + (willCreate ? '새 카테고리로 저장' : '이 카테고리에 쌓기') + '</button></div>' +
-      '<p class="help" style="text-align:center;margin-top:8px">저장하면 새 항목이 오늘 복습 대기로 들어가요.</p></div>';
-    return h;
-  }
-
   /* ============================================================
-     새 각도로 출제 (변형 출제)
+     전체 지식 복습 출제
      ============================================================ */
   function renderGen() {
     var g = ui.gen || { scope: 'all', step: 0, stage: 'loading', error: '' };
-    var h = appbar({ eyebrow: 'AI 출제', title: '새 각도로 출제', back: true, backAct: 'gen-cancel' });
+    var title = g.scope && g.scope !== 'all' ? '카테고리 복습' : '전체 지식 복습';
+    var h = appbar({ eyebrow: '저장된 지식에서 출제', title: title, back: true, backAct: 'gen-cancel' });
     if (g.stage === 'error') {
       h += '<div class="note-box" style="border-color:var(--red-line);background:var(--red-soft);color:#991B1B"><span class="ic">' + icon('info', 16) + '</span><div>' + esc(g.error || '출제에 실패했어요.') + '</div></div>' +
         '<div class="btn-row"><button class="btn ghost" data-act="gen-cancel">닫기</button>' +
-        '<button class="btn primary" data-act="gen-retry">' + icon('refresh', 16) + '다시 시도</button></div>';
+        '<button class="btn primary" data-act="gen-retry">' + icon('refresh', 16) + '다시 시도</button></div>' +
+        '<button class="btn ghost" style="margin-top:9px" data-act="start-mixed">저장된 문제로 복습하기</button>';
       return h;
     }
-    var steps = ['내 지식 노트 읽는 중', '이미 낸 문제와 겹치지 않게 각도 고르는 중', '새 문제 만드는 중'];
+    var steps = ['저장된 지식 노트 고르는 중', '이미 낸 문제와 겹치지 않게 각도 고르는 중', '새 문제 만드는 중'];
     h += '<div class="steps">';
     steps.forEach(function (s, i) {
       var cls = i < g.step ? 'done' : (i === g.step ? 'run' : '');
       h += '<div class="step ' + cls + '"><span class="sd">' + (i < g.step ? '✓' : '') + '</span>' + s + '</div>';
     });
-    h += '</div><p class="help" style="text-align:center;margin-top:12px">내가 넣은 메모·노트 안에서만 출제합니다. 보통 5~15초 걸립니다.</p>';
+    h += '</div><p class="help" style="text-align:center;margin-top:12px">쌓인 지식 노트 전체에서 매번 다른 조합으로 6~8문항을 만듭니다. 보통 3~10초 걸립니다.</p>';
     return h;
   }
 
@@ -1905,6 +1972,7 @@
       (opts.mode === 'mixed' ? '오늘의 교차학습' :
        opts.mode === 'types' ? '유형 섞기' :
        opts.mode === 'weak' ? '약점 집중' :
+       opts.mode === 'review' ? '전체 지식 복습' :
        opts.mode === 'cards' ? '플래시카드' :
        opts.mode === 'quiz' ? '퀴즈' : '카테고리 학습');
     ui.session = {
@@ -2206,13 +2274,37 @@
   }
   function sleepMs(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
 
+  /* v2.0.0 AI 호출 타임아웃 — 느린 응답에 5분씩 멈춰 있지 않도록 AbortController로 끊습니다. */
+  var AI_TIMEOUT_MS = 22000;
+  function withAiTimeout(url, init, ms) {
+    var limit = ms || AI_TIMEOUT_MS;
+    if (typeof AbortController === 'undefined') return netFetch(url, init);
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, limit);
+    var opts = {};
+    Object.keys(init || {}).forEach(function (k) { opts[k] = init[k]; });
+    opts.signal = ctrl.signal;
+    return netFetch(url, opts).then(function (r) { clearTimeout(timer); return r; }, function (e) {
+      clearTimeout(timer);
+      e = e || new Error('aborted');
+      if (e.name === 'AbortError' || /abort/i.test(String(e.message))) e.hmsTimeout = true;
+      throw e;
+    });
+  }
+
   /* generateContent 한 번 호출 — 결과를 상태 객체로 돌려줍니다(예외로 던지지 않음). */
   async function geminiGenerate(model, bodyReq) {
     var out = { ok: false };
     try {
-      out.res = await netFetch(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
+      out.res = await withAiTimeout(GEMINI + '/models/' + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(apiKey),
         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
     } catch (e) {
+      if (e && e.hmsTimeout) {
+        out.timeout = true;
+        out.error = new Error('AI 응답이 ' + Math.round(AI_TIMEOUT_MS / 1000) + '초 안에 오지 않아 중단했어요. 잠시 후 다시 시도하거나 설정에서 다른 모델을 골라 주세요.');
+        out.error.timeout = true;
+        return out;
+      }
       out.network = true;
       out.error = new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
       return out;
@@ -2276,7 +2368,8 @@
     '6. 해설(explanation)도 원문에 근거해서만 1~2문장으로 쓰세요.'
   ].join('\n');
 
-  var GEN_SCHEMA = {
+  /* v2.0.0 지식 추가 — AI 호출 1번으로 카테고리 배정 + 요약 + 지식 노트만 받습니다(카드·퀴즈 없음). */
+  var STUDY_SCHEMA = {
     type: 'OBJECT',
     properties: {
       categoryMode: { type: 'STRING', enum: ['existing', 'new'] },
@@ -2284,49 +2377,73 @@
       title: { type: 'STRING' },
       memoTitle: { type: 'STRING' },
       summary: { type: 'STRING' },
+      understoodSummary: { type: 'STRING' },
+      clarificationQuestion: { type: 'STRING' },
       notes: {
         type: 'ARRAY', items: {
           type: 'OBJECT',
           properties: {
             title: { type: 'STRING' },
-            lines: { type: 'ARRAY', items: { type: 'STRING' } },
+            summary: { type: 'STRING' },
+            keyPoints: { type: 'ARRAY', items: { type: 'STRING' } },
             sourceQuote: { type: 'STRING' }
           },
-          required: ['title', 'lines', 'sourceQuote']
-        }
-      },
-      cards: {
-        type: 'ARRAY', items: {
-          type: 'OBJECT',
-          properties: { front: { type: 'STRING' }, back: { type: 'STRING' }, sourceQuote: { type: 'STRING' } },
-          required: ['front', 'back', 'sourceQuote']
-        }
-      },
-      quizzes: {
-        type: 'ARRAY', items: {
-          type: 'OBJECT',
-          properties: {
-            type: { type: 'STRING', enum: ['ox', 'mc', 'scenario'] },
-            question: { type: 'STRING' },
-            options: { type: 'ARRAY', items: { type: 'STRING' } },
-            answer: { type: 'INTEGER' },
-            explanation: { type: 'STRING' },
-            sourceQuote: { type: 'STRING' }
-          },
-          required: ['type', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
+          required: ['title', 'summary', 'keyPoints', 'sourceQuote']
         }
       }
     },
-    required: ['categoryMode', 'title', 'memoTitle', 'summary', 'notes', 'cards', 'quizzes']
+    required: ['categoryMode', 'title', 'memoTitle', 'summary', 'understoodSummary', 'clarificationQuestion', 'notes']
   };
 
-  var VARIANT_SCHEMA = {
+  function buildStudyPrompt(memo, title) {
+    return [
+      '당신은 병원 경영 실무 학습 앱의 “지식 허브 정리 도우미”입니다. 사용자가 방금 붙여넣은 업무 메모를 읽고, (1) 어느 카테고리에 넣을지 판단하고 (2) 나중에 복습 문제로 되살릴 수 있는 지식 노트로 정리하세요.',
+      '',
+      '[이번 호출의 범위 — 문제는 만들지 않습니다]',
+      '- 카드·퀴즈·O/X 문제를 만들지 마세요. 복습 문제는 저장된 지식 전체에서 따로 출제합니다.',
+      '- 한 번의 응답으로 카테고리 배정·요약·지식 노트만 채우고 빠르게 끝내세요.',
+      '',
+      GROUNDING_RULES,
+      '',
+      '[카테고리 배정]',
+      '- 아래 [기존 카테고리] 중 이 메모를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
+      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
+      '- 메모 일부만 맞으면 가장 많이 맞는 하나만 고르세요.',
+      '',
+      '[기존 카테고리]',
+      categoryBrief(),
+      '',
+      '[해석 — 사용자가 바로 판단할 수 있게]',
+      '- understoodSummary: 이 메모가 무엇에 대한 것인지·핵심 주장·대상·다음 할 일이 드러나게 한국어 2~3문장.',
+      '- 확실하지 않아 확인이 필요한 부분은 그 문장 끝에 [확인 필요: 무엇이 불확실한지] 형식으로 짧게 붙이세요.',
+      '- clarificationQuestion: 의도가 갈릴 수 있을 때 사용자에게 던질 짧은 질문 1개(40자 이내). 충분히 분명하면 빈 문자열 "".',
+      '',
+      '[만들 것]',
+      '- memoTitle: 이번에 넣는 자료를 한 줄로 부르는 이름 (20자 이내)',
+      '- summary: 이 자료의 핵심을 1~2문장으로. 원문 표현과 수치를 살릴 것',
+      '- notes: 1~3개의 지식 노트. 노트마다',
+      '  · title: 노트 제목 (20자 이내, 예: "청구 삭감 원인")',
+      '  · summary: 이 노트가 기억시킬 핵심을 1~2문장으로',
+      '  · keyPoints: 원문에 적힌 사실·수치·기준을 3~6개. 각 항목은 원문 표현을 살린 짧은 문장',
+      '  · sourceQuote: 근거가 된 원문 문장을 글자 그대로 복사 (원문에 없는 문장 금지)',
+      '- 수치·비율·금액은 원문의 값과 단위 그대로 쓰세요.',
+      '',
+      '[주제명(사용자 지정)] ' + (title || '(없음 — 메모에서 정할 것)'),
+      '',
+      '[새 메모]',
+      String(memo || '').slice(0, 20000)
+    ].join('\n');
+  }
+
+  /* v2.0.0 전체 지식 교차 복습 — 저장된 노트에서 6~8문항을 매번 새로 만듭니다. */
+  var REVIEW_SCHEMA = {
     type: 'OBJECT',
     properties: {
       items: {
         type: 'ARRAY', items: {
           type: 'OBJECT',
           properties: {
+            noteId: { type: 'STRING' },
             categoryId: { type: 'STRING' },
             type: { type: 'STRING', enum: ['ox', 'mc', 'blank', 'scenario'] },
             angle: { type: 'STRING' },
@@ -2336,126 +2453,16 @@
             explanation: { type: 'STRING' },
             sourceQuote: { type: 'STRING' }
           },
-          required: ['categoryId', 'type', 'angle', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
+          required: ['noteId', 'categoryId', 'type', 'angle', 'question', 'options', 'answer', 'explanation', 'sourceQuote']
         }
       }
     },
     required: ['items']
   };
 
-  /* 1단계: 메모 해석 & 의도 확인 — 카테고리 추천 + 풀어 쓴 이해 + 확인 질문만 받습니다. */
-  var INTERPRET_SCHEMA = {
-    type: 'OBJECT',
-    properties: {
-      categoryMode: { type: 'STRING', enum: ['existing', 'new'] },
-      categoryId: { type: 'STRING' },
-      title: { type: 'STRING' },
-      understoodSummary: { type: 'STRING' },
-      clarificationQuestion: { type: 'STRING' }
-    },
-    required: ['categoryMode', 'title', 'understoodSummary', 'clarificationQuestion']
-  };
-
-  function buildInterpretPrompt(memo, title) {
+  function buildReviewPrompt(corpus, avoid, sources, count) {
     return [
-      '당신은 병원 경영 실무 학습 앱에서, 사용자가 방금 적은 짧고 함축적인 업무 메모를 읽고 "사용자가 전하려는 내용"을 풀어 확인해 주는 도우미입니다.',
-      '지금은 문제·노트를 만들지 말고, 해석안만 만드세요. 사용자가 이 해석을 확인하거나 고친 뒤에 문제를 만들게 됩니다.',
-      '',
-      '[해석 규칙 — 지어내지 않기]',
-      '1. 메모에 적힌 내용과 그 문맥만으로 해석하세요. 메모에 없는 병원 경영 상식, 외부 사실, 통계, 법조문, 사례, 인물, 기관을 새로 지어내지 마세요.',
-      '2. 생략된 주어·목적어·인과관계는 문맥상 가장 자연스러운 의미로 풀어 쓰되, 원문에 없는 구체적 사실(숫자·기관·날짜·정책명)을 보태지 마세요.',
-      '3. 확실하지 않아 사용자 확인이 필요한 부분은 그 문장 끝에 [확인 필요: 무엇이 불확실한지] 형식으로 짧게 붙이세요.',
-      '4. understoodSummary는 한국어 2~4문장. 사용자가 읽고 "맞다/틀리다"를 바로 판단할 수 있게, 무엇에 대한 메모인지·핵심 주장·대상·목적·다음에 할 일이 드러나게 쓰세요.',
-      '5. 메모가 한 줄짜리라도 없는 맥락을 채워 넣지 말고, 아는 것과 확인이 필요한 것을 나눠 쓰세요.',
-      '',
-      '[카테고리 추천]',
-      '- 아래 [기존 카테고리] 중 이 메모를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
-      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
-      '- 메모 일부만 맞으면 가장 많이 맞는 하나만 고르세요.',
-      '',
-      '[기존 카테고리]',
-      categoryBrief(),
-      '',
-      '[확인 질문]',
-      '- clarificationQuestion: 메모가 너무 짧거나 함축적이어서 의도가 갈릴 수 있을 때, 사용자에게 던질 짧은 질문 1개(40자 이내).',
-      '- 예: "이 메모는 회의에서 내린 결정인가요, 아니면 제가 할 일 목록인가요?"',
-      '- 메모만으로 의도가 충분히 분명하면 빈 문자열 ""로 두세요.',
-      '',
-      '[주제명(사용자 지정)] ' + (title || '(없음 — 메모에서 정할 것)'),
-      '',
-      '[새 메모]',
-      String(memo || '').slice(0, 20000)
-    ].join('\n');
-  }
-
-  function normalizeInterpretation(raw, memo, fallbackTitle) {
-    if (!raw || typeof raw !== 'object') throw new Error('AI 해석을 이해하지 못했어요. 다시 시도해 주세요.');
-    var d = { categoryMode: 'new', categoryId: '', title: '', understoodSummary: '', clarificationQuestion: '' };
-    var cid = String(raw.categoryId || '').trim();
-    if (String(raw.categoryMode || '').toLowerCase() === 'existing' && cid && deckById(cid)) {
-      d.categoryMode = 'existing';
-      d.categoryId = cid;
-    }
-    d.title = String(raw.title || '').trim().slice(0, 60);
-    d.understoodSummary = String(raw.understoodSummary || raw.understood_summary || raw.summary || '').trim().slice(0, 800);
-    d.clarificationQuestion = String(raw.clarificationQuestion || raw.clarification_question || '').trim().slice(0, 200);
-    if (!d.understoodSummary) throw new Error('AI가 메모 해석을 만들지 못했어요. 다시 시도해 주세요.');
-    if (d.categoryMode === 'existing') d.title = deckById(d.categoryId).title;
-    if (!d.title) {
-      d.title = (fallbackTitle || memo.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0] || '새 카테고리').slice(0, 40);
-    }
-    return d;
-  }
-
-  function buildPrompt(memo, title, confirmed) {
-    return [
-      '당신은 병원 경영 실무 학습 앱의 정리 도우미입니다. 사용자가 방금 넣은 자료를 "내 지식 노트"로 정리해, 이미 쌓아 둔 카테고리 중 알맞은 곳에 넣거나 새 카테고리를 만듭니다.',
-      '',
-      GROUNDING_RULES,
-      '',
-      '[카테고리 배정]',
-      '- 아래 [기존 카테고리] 중 이 자료를 넣을 곳이 있으면 categoryMode="existing", categoryId에 그 id를 넣으세요.',
-      '- 주제가 실질적으로 다르면 categoryMode="new"로 하고, title에 새 카테고리 이름(20자 이내)을 넣으세요.',
-      '- 자료 일부만 기존 카테고리와 맞으면, 가장 많이 맞는 하나만 고르세요.',
-      (confirmed && confirmed.categoryMode === 'existing' && confirmed.categoryId && deckById(confirmed.categoryId)
-        ? '- 사용자가 이 자료를 「' + deckById(confirmed.categoryId).title + '」(id: ' + confirmed.categoryId + ')에 넣기로 이미 확인했습니다. 반드시 categoryMode="existing", categoryId="' + confirmed.categoryId + '"로 답하세요.'
-        : ''),
-      (confirmed && confirmed.categoryMode === 'new'
-        ? '- 사용자가 새 카테고리로 만들기로 이미 확인했습니다. 반드시 categoryMode="new", title="' + String(confirmed.categoryTitle || title || '').slice(0, 60) + '"로 답하세요.'
-        : ''),
-      '',
-      '[기존 카테고리]',
-      categoryBrief(),
-      '',
-      (confirmed && confirmed.summary
-        ? '[사용자가 확인한 이해 — 이 해석을 기준으로 정리하세요]\n' +
-          confirmed.summary + '\n' +
-          '- 위 내용은 사용자가 AI 해석을 검토·수정해 확인한 것입니다. 노트·카드·퀴즈는 원문과 이 확인된 이해에 함께 맞아야 합니다.\n' +
-          '- 원문과 확인된 이해 어디에도 없는 새로운 사실·수치·사례는 넣지 마세요.\n' +
-          '- 요약(summary)과 메모 제목(memoTitle)도 확인된 이해를 반영하세요.\n'
-        : ''),
-      '[만들 것]',
-      '- memoTitle: 이번에 넣는 자료를 한 줄로 부르는 이름 (20자 이내)',
-      '- summary: 이 자료의 핵심을 2~3문장으로. 원문 표현을 살릴 것',
-      '- notes: 1~3개 섹션, 각 섹션 2~5문장. 각 문장에서 핵심 용어 1~2개를 {{이렇게}} 중괄호로 감싸 빈칸 학습이 되게 하세요. 한 문장에 3개 이상은 넣지 마세요.',
-      '- cards: 3~8장. front는 원문만으로 답할 수 있는 한 문장 질문, back은 원문 표현으로 1~2문장.',
-      '- quizzes: 3~6문항. 유형을 섞으세요 — "ox" 1~2개, "mc" 1~3개, "scenario" 1~2개.',
-      '  ox는 options를 ["O","X"]로, answer는 0(맞음) 또는 1(틀림).',
-      '  mc와 scenario는 options 4개, answer는 0~3 인덱스.',
-      '  scenario는 "상황: …"으로 시작하는 실제 병원 업무 상황을 제시하고, 원문 기준으로 가장 적절한 대응을 고르게 하세요.',
-      '- 질문 각도도 섞으세요: 수치·기준 확인 / 원인과 결과 / 비교·대조 / 실무 판단',
-      '- 모든 텍스트는 한국어. 환자 이름·연락처 등 개인정보는 넣지 마세요.',
-      '',
-      '[주제명(사용자 지정)] ' + (title || '(없음 — 자료에서 정할 것)'),
-      '',
-      '[새 자료]',
-      String(memo || '').slice(0, 20000)
-    ].join('\n');
-  }
-
-  function buildVariantPrompt(corpus, avoid, decks) {
-    return [
-      '당신은 같은 자료를 여러 각도로 되묻는 병원 경영 학습 출제자입니다. 아래 [내 지식 노트]에 있는 내용만으로 새로운 문제 세트를 만드세요.',
+      '당신은 저장된 지식 전체를 매번 다른 각도로 되묻는 병원 경영 복습 출제자입니다. 아래 [내 지식 노트]에 있는 내용만으로 새 문제 세트를 만드세요.',
       '',
       GROUNDING_RULES,
       '',
@@ -2471,10 +2478,13 @@
       '[이미 낸 문제 — 같은 질문을 다시 내지 마세요]',
       avoid,
       '',
-      '[카테고리 id — 각 문제의 categoryId에 자료가 속한 카테고리 id를 정확히 넣으세요]',
-      decks.map(function (d) { return '- ' + d.id + ' = ' + d.title; }).join('\n'),
+      '[근거 연결 — 매우 중요]',
+      '- 각 문제의 noteId에는 근거가 된 지식 노트의 id를 아래 목록에서 정확히 복사하세요.',
+      '- categoryId에는 그 노트가 속한 카테고리 id를 넣으세요.',
+      '- sourceQuote에는 근거 노트의 원문 문장을 글자 그대로 넣으세요.',
+      sources.map(function (x) { return '- noteId: ' + x.id + ' | categoryId: ' + x.deckId + ' | ' + x.deckTitle + ' · ' + x.title; }).join('\n'),
       '',
-      '[분량] 6~8문항. 유형과 각도를 골고루 섞으세요.',
+      '[분량] ' + (count || 7) + '문항 (6~8문항). 유형과 카테고리를 골고루 섞으세요.',
       '',
       '[내 지식 노트]',
       corpus
@@ -2489,79 +2499,72 @@
     return JSON.parse(t);
   }
 
-  function normalizeGenerated(raw, memo, fallbackTitle) {
-    var d = { categoryMode: 'new', categoryId: '', title: '', memoTitle: '', summary: '', notes: [], cards: [], quizzes: [] };
-    if (!raw || typeof raw !== 'object') throw new Error('AI 응답을 이해하지 못했어요.');
-
-    var rawMode = String(raw.categoryMode || '').toLowerCase();
+  function normalizeStudy(raw, memo, fallbackTitle) {
+    if (!raw || typeof raw !== 'object') throw new Error('AI 정리 결과를 이해하지 못했어요. 다시 시도해 주세요.');
+    var d = {
+      categoryMode: 'new', categoryId: '', title: '', memoTitle: '', summary: '',
+      understoodSummary: '', clarificationQuestion: '', notes: []
+    };
     var cid = String(raw.categoryId || '').trim();
-    if (rawMode === 'existing' && cid && deckById(cid)) {
+    if (String(raw.categoryMode || '').toLowerCase() === 'existing' && cid && deckById(cid)) {
       d.categoryMode = 'existing';
       d.categoryId = cid;
     }
-    d.title = String(raw.title || fallbackTitle || '').trim().slice(0, 60);
+    d.title = String(raw.title || '').trim().slice(0, 60);
     d.memoTitle = String(raw.memoTitle || '').trim().slice(0, 60);
     d.summary = String(raw.summary || '').trim().slice(0, 400);
+    d.understoodSummary = String(raw.understoodSummary || raw.understood_summary || '').trim().slice(0, 900);
+    d.clarificationQuestion = String(raw.clarificationQuestion || raw.clarification_question || '').trim().slice(0, 200);
 
-    (Array.isArray(raw.notes) ? raw.notes : []).slice(0, 4).forEach(function (n) {
-      var lines = (Array.isArray(n && n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean);
-      if (n && n.title && lines.length) {
-        d.notes.push({ title: String(n.title).slice(0, 60), lines: lines.slice(0, 8), sourceQuote: String(n.sourceQuote || '').trim().slice(0, 400) });
-      }
-    });
-    (Array.isArray(raw.cards) ? raw.cards : []).slice(0, 12).forEach(function (c) {
-      var f = String((c && (c.front || c.question)) || '').trim();
-      var b = String((c && (c.back || c.answer)) || '').trim();
-      if (f && b) d.cards.push({ front: f.slice(0, 300), back: b.slice(0, 600), sourceQuote: String((c && c.sourceQuote) || '').trim().slice(0, 400) });
-    });
-    (Array.isArray(raw.quizzes) ? raw.quizzes : []).slice(0, 10).forEach(function (q) {
-      if (!q) return;
-      var rawType = String(q.type || '').toLowerCase();
-      var isOx = rawType === 'ox' || (Array.isArray(q.options) && q.options.length === 2 && String(q.options[0]).toUpperCase() === 'O');
-      var isSc = !isOx && (rawType.indexOf('scenario') >= 0 || rawType.indexOf('case') >= 0 || rawType.indexOf('시나리오') >= 0 || rawType.indexOf('상황') >= 0);
-      var text = String(q.question || q.q || '').trim();
-      if (!text) return;
-      var opts = Array.isArray(q.options) ? q.options.map(function (o) { return String(o).trim(); }) : [];
-      var ans = q.answer;
-      if (isOx) {
-        opts = ['O', 'X'];
-        if (typeof ans === 'string') ans = /^o|맞|true/i.test(ans) ? 0 : 1;
-        ans = Number(ans) === 1 ? 1 : 0;
-      } else {
-        opts = opts.slice(0, 4);
-        while (opts.length < 4) opts.push('보기 ' + (opts.length + 1));
-        ans = clamp(Number(ans) || 0, 0, 3);
-      }
-      d.quizzes.push({
-        type: isOx ? 'ox' : (isSc ? 'scenario' : 'mc'),
-        q: text.slice(0, 400),
-        options: opts,
-        answer: ans,
-        explain: String(q.explanation || q.explain || '').slice(0, 500),
-        sourceQuote: String(q.sourceQuote || '').trim().slice(0, 400)
+    (Array.isArray(raw.notes) ? raw.notes : []).slice(0, 3).forEach(function (n) {
+      if (!n) return;
+      var keyPoints = (Array.isArray(n.keyPoints) ? n.keyPoints : []).map(function (p) { return String(p || '').trim(); }).filter(Boolean).slice(0, 6);
+      var lines = (Array.isArray(n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean).slice(0, 8);
+      var title = String(n.title || '').trim().slice(0, 60);
+      if (!title || (!keyPoints.length && !lines.length)) return;
+      if (!lines.length) lines = keyPoints.map(autoBlankLine);
+      d.notes.push({
+        title: title,
+        summary: String(n.summary || '').trim().slice(0, 300),
+        keyPoints: keyPoints,
+        lines: lines,
+        sourceQuote: String(n.sourceQuote || '').trim().slice(0, 400)
       });
     });
-    if (!d.notes.length && !d.cards.length && !d.quizzes.length) throw new Error('AI가 만든 항목이 없어요. 자료를 조금 더 넣고 다시 시도해 주세요.');
-    if (!d.title) {
-      d.title = memo.split('\n').map(function (s) { return s.trim(); }).filter(Boolean)[0].slice(0, 40) || '새 카테고리';
+
+    if (!d.understoodSummary) d.understoodSummary = d.summary || splitLines(memo)[0] || '';
+    if (!d.understoodSummary && !d.notes.length) {
+      throw new Error('AI가 메모를 정리하지 못했어요. 다시 시도해 주세요.');
+    }
+    if (!d.notes.length) {
+      var pts = splitLines(memo).slice(0, 4);
+      d.notes.push({
+        title: (d.memoTitle || '정리 노트').slice(0, 40),
+        summary: d.summary || '', keyPoints: pts,
+        lines: pts.map(autoBlankLine), sourceQuote: pts[0] || ''
+      });
     }
     if (d.categoryMode === 'existing') d.title = deckById(d.categoryId).title;
+    if (!d.title) d.title = (fallbackTitle || splitLines(memo)[0] || '새 카테고리').slice(0, 40);
     return d;
   }
 
-  function normalizeVariants(raw, decks) {
-    var out = [];
-    var allowed = decks.map(function (d) { return d.id; });
+  function normalizeReview(raw, sources, count) {
+    var byId = {};
+    sources.forEach(function (s) { byId[s.id] = s; });
     var seen = {};
     db.decks.forEach(function (d) { (d.quizzes || []).forEach(function (q) { seen[String(q.q).trim()] = true; }); });
     var arr = raw && Array.isArray(raw.items) ? raw.items : [];
-    arr.slice(0, 10).forEach(function (v) {
+    var out = [];
+    arr.slice(0, Math.max(8, count || 8)).forEach(function (v) {
       if (!v) return;
+      var src = byId[String(v.noteId || '').trim()];
+      if (!src) return;                       // 저장된 내 지식과 연결되지 않는 문항은 버립니다.
+      var question = String(v.question || v.q || '').trim();
+      if (!question || seen[question]) return;
       var t = String(v.type || '').toLowerCase();
       var type = t === 'ox' ? 'ox' : t === 'scenario' ? 'scenario' :
         (t === 'blank' || t === 'fill' || t === 'cloze' || t.indexOf('빈칸') >= 0) ? 'blank' : 'mc';
-      var question = String(v.question || v.q || '').trim();
-      if (!question || seen[question]) return;
       var opts = Array.isArray(v.options) ? v.options.map(function (o) { return String(o).trim(); }).filter(Boolean) : [];
       var ans = v.answer;
       if (type === 'ox') {
@@ -2573,18 +2576,18 @@
         if (opts.length < 2) return;
         ans = clamp(Number(ans) || 0, 0, opts.length - 1);
       }
-      var deckId = String(v.categoryId || '').trim();
-      if (allowed.indexOf(deckId) < 0) deckId = allowed[0];
       seen[question] = true;
       out.push({
-        categoryId: deckId, type: type, angle: String(v.angle || '').slice(0, 40),
+        noteId: src.id, categoryId: src.deckId, deckTitle: src.deckTitle,
+        type: type, angle: String(v.angle || '').slice(0, 40),
         question: question.slice(0, 400), options: opts, answer: ans,
         explanation: String(v.explanation || '').slice(0, 500),
-        sourceQuote: String(v.sourceQuote || '').trim().slice(0, 400)
+        sourceQuote: String(v.sourceQuote || '').trim().slice(0, 400) || src.quote
       });
     });
     return out;
   }
+
 
   function apiError(status, body) {
     var msg = '';
@@ -2600,17 +2603,21 @@
   async function callGemini(prompt, schema, temperature) {
     if (offlineMode()) throw new Error('외부 전송 차단 모드가 켜져 있어 AI 호출을 보내지 않았어요.');
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
-    var bodyReq = {
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: {
+
+    /* 모델마다 본문을 새로 만듭니다 — 2.5 Flash 계열에만 thinkingBudget 0을 넣고, 거절되면 빼고 다시 보냅니다. */
+    var noThinking = false;
+    function buildBody(model) {
+      var gc = {
         temperature: temperature == null ? 0.4 : temperature,
         responseMimeType: 'application/json',
         responseSchema: schema
-      }
-    };
+      };
+      if (!noThinking && /^gemini-2\.5-flash/.test(model)) gc.thinkingConfig = { thinkingBudget: 0 };
+      return { contents: [{ role: 'user', parts: [{ text: prompt }] }], generationConfig: gc };
+    }
 
     var original = settings.model || DEFAULT_MODEL;
-    var MAX_ATTEMPTS = 4;          // 한 요청당 최대 4번(같은 모델 1회 재시도 + 다른 모델 우회 포함)
+    var MAX_ATTEMPTS = 3;          // v2.0.0: 503 우회를 짧게 — 같은 모델 1회 재시도 + 다른 모델 1회
     var tried = {};
     var attempts = 0;
     var sameRetryDone = false;
@@ -2646,7 +2653,7 @@
       tried[model] = true;
       attempts += 1;
 
-      var r = await geminiGenerate(model, bodyReq);
+      var r = await geminiGenerate(model, buildBody(model));
 
       if (r.ok) {
         if (model !== original && model404) {
@@ -2662,6 +2669,17 @@
 
       lastErr = r.error;
 
+      /* 타임아웃 — 같은 모델을 다시 기다리지 않고 바로 안내합니다. */
+      if (r.timeout) throw r.error;
+
+      /* thinkingConfig를 모르는 모델이면 빼고 같은 모델로 한 번 더 */
+      if (r.status === 400 && !noThinking && /thinking/i.test(String(r.body || ''))) {
+        noThinking = true;
+        tried[model] = false;
+        attempts -= 1;
+        continue;
+      }
+
       /* 404 / 모델 없음 → 남은 후보를 이어서, 필요하면 키의 실제 모델 목록을 받아 재시도 */
       if (r.modelMissing) {
         model404 = true;
@@ -2676,13 +2694,13 @@
         continue;
       }
 
-      /* v1.6.0 503·429 일시 혼잡 → 같은 모델을 0.9초 뒤 한 번 더, 그다음은 다음 순위 모델로 */
+      /* v1.6.0 503·429 일시 혼잡 → 같은 모델을 0.7초 뒤 한 번 더, 그다음은 다음 순위 모델로 */
       if (r.transient) {
         congestion = true;
         congestionStatus = r.status || 0;
         if (attempts === 1 && !sameRetryDone) {
           sameRetryDone = true;
-          await sleepMs(900);
+          await sleepMs(700);
           repeatModel = model;   // 같은 모델로 한 번 더
           continue;
         }
@@ -2705,37 +2723,55 @@
     throw new Error('Gemini 호출에 실패했어요. 설정에서 모델과 키를 확인해 주세요.');
   }
 
-  async function interpretMemo(memo, title) {
-    var raw = await callGemini(buildInterpretPrompt(memo, title), INTERPRET_SCHEMA, 0.25);
-    return normalizeInterpretation(raw, memo, title);
+  /* v2.0.0 1단계: 한 번의 가벼운 호출로 카테고리 배정 + 요약 + 지식 노트(카드·퀴즈 없음) */
+  async function studyMemo(memo, title) {
+    var raw = await callGemini(buildStudyPrompt(memo, title), STUDY_SCHEMA, 0.25);
+    return normalizeStudy(raw, memo, title);
   }
 
-  async function generateFromMemo(memo, title, confirmed) {
-    var raw = await callGemini(buildPrompt(memo, title, confirmed), GEN_SCHEMA, 0.35);
-    var d = normalizeGenerated(raw, memo, title);
-    if (confirmed && confirmed.summary) {
-      d.understood = String(confirmed.summary).slice(0, 800);
-      if (!d.summary) d.summary = d.understood.slice(0, 400);
-    }
-    return d;
+  var MAX_REVIEW_QUIZZES = 40;
+
+  function trimReviewQuizzes(deck) {
+    var review = (deck.quizzes || []).filter(function (q) { return q.origin === 'review' || q.origin === 'variant' || q.origin === 'local'; });
+    if (review.length <= MAX_REVIEW_QUIZZES) return;
+    var drop = review.sort(function (a, b) { return String(a.createdAt || '').localeCompare(String(b.createdAt || '')); })
+      .slice(0, review.length - MAX_REVIEW_QUIZZES);
+    var dropIds = {};
+    drop.forEach(function (q) { dropIds[q.id] = true; delete db.srs['q:' + deck.id + ':' + q.id]; });
+    deck.quizzes = deck.quizzes.filter(function (q) { return !dropIds[q.id]; });
   }
 
-  async function generateVariants(scopeDeckId) {
+  /* v2.0.0 복습: 저장된 지식 전체(또는 선택 카테고리)에서 매번 새 문제 세트 */
+  async function generateReviewQuestions(scopeDeckId) {
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
     var scoped = scopeDeckId && scopeDeckId !== 'all';
     var decks = scoped
       ? [deckById(scopeDeckId)].filter(Boolean)
-      : db.decks.filter(function (d) { return (d.memos || []).length || (d.notes || []).length; });
-    if (!decks.length) throw new Error('출제할 내 자료가 없어요. 먼저 업무 메모를 추가해 주세요.');
+      : db.decks.filter(function (d) { return (d.notes || []).length || (d.memos || []).length; });
+    if (!decks.length) throw new Error('복습할 내 지식이 없어요. 먼저 업무 메모를 추가해 주세요.');
 
-    var corpus = decks.map(function (d) {
-      return '### 카테고리: ' + d.title + ' (id: ' + d.id + ')\n' + deckKnowledge(d);
-    }).join('\n\n').slice(0, 24000);
+    var all = reviewSources(decks);
+    if (!all.length) throw new Error('복습할 지식 노트가 없어요. 지식 추가로 노트를 먼저 쌓아 주세요.');
+    /* 매번 다른 조합이 되도록 노트를 섞고, 프롬프트가 감당할 만큼만 보냅니다. */
+    var picked = [], used = 0;
+    shuffle(all).forEach(function (s) {
+      if (used > 16000) return;
+      picked.push(s);
+      used += s.body.length + 80;
+    });
+    picked = picked.slice(0, 40);
+
+    var corpus = picked.map(function (s) {
+      return '### [' + s.deckTitle + '] ' + s.title + '\n' +
+        '- noteId: ' + s.id + ' / categoryId: ' + s.deckId + '\n' +
+        (s.body ? '- 내용: ' + s.body + '\n' : '') +
+        (s.quote ? '- 원문: ' + s.quote : '');
+    }).join('\n\n');
     var avoid = recentQuestionList(scopeDeckId);
 
-    var raw = await callGemini(buildVariantPrompt(corpus, avoid, decks), VARIANT_SCHEMA, 0.9);
-    var items = normalizeVariants(raw, decks);
-    if (!items.length) throw new Error('새 문제를 만들지 못했어요. 조금 뒤 다시 시도해 주세요.');
+    var raw = await callGemini(buildReviewPrompt(corpus, avoid, picked, 7), REVIEW_SCHEMA, 0.95);
+    var items = normalizeReview(raw, picked, 7);
+    if (!items.length) throw new Error('저장된 지식과 연결되는 문제를 만들지 못했어요. 조금 뒤 다시 시도해 주세요.');
 
     var created = [];
     items.forEach(function (v) {
@@ -2743,16 +2779,74 @@
       var quiz = {
         id: uid('q'), type: v.type, q: v.question, options: v.options, answer: v.answer,
         explain: v.explanation, sourceQuote: v.sourceQuote, angle: v.angle,
-        origin: 'variant', memoId: null, createdAt: nowIso()
+        noteId: v.noteId, origin: 'review', memoId: null, createdAt: nowIso()
       };
       deck.quizzes.push(quiz);
       var key = 'q:' + deck.id + ':' + quiz.id;
       db.srs[key] = newSrs(today(), 0);
       created.push({ key: key, deckId: deck.id, kind: quizKind(quiz), refId: quiz.id });
     });
-    decks.forEach(trimVariants);
+    decks.forEach(trimReviewQuizzes);
     persist();
     return created;
+  }
+
+  /* 키가 없거나 외부 전송 차단 모드일 때 — 저장된 노트로 로컬 문제를 만듭니다. */
+  function localReviewQuestions(scopeDeckId) {
+    var scoped = scopeDeckId && scopeDeckId !== 'all';
+    var decks = scoped
+      ? [deckById(scopeDeckId)].filter(Boolean)
+      : db.decks.filter(function (d) { return (d.notes || []).length || (d.memos || []).length; });
+    var sources = reviewSources(decks);
+    if (!sources.length) { toast('복습할 지식 노트가 없어요. 지식 추가로 노트를 먼저 쌓아 주세요.', true); return null; }
+
+    var tokens = [];
+    sources.forEach(function (s) {
+      var m = String(s.body || '').match(new RegExp(NUM_TOKEN.source, 'g')) || [];
+      m.forEach(function (t) { if (tokens.indexOf(t) < 0) tokens.push(t); });
+    });
+    var created = [];
+    var plan = [];
+    shuffle(sources).forEach(function (src, i) {
+      var points = String(src.body || '').split(/(?<=[.!?])\s+/).map(function (x) { return x.trim(); }).filter(function (x) { return x.length >= 8; });
+      if (!points.length) points = [src.body || src.title];
+      plan.push({ src: src, point: points[i % points.length], mode: 'blank' });
+      if (points.length > 1 || !NUM_TOKEN.test(points[0])) {
+        plan.push({ src: src, point: points[(i + 1) % points.length], mode: 'ox' });
+      }
+    });
+    shuffle(plan).slice(0, 8).forEach(function (job, i) {
+      var s = job.src;
+      var deck = deckById(s.deckId);
+      if (!deck) return;
+      var point = String(job.point || '').slice(0, 160);
+      var num = point.match(NUM_TOKEN);
+      var quiz;
+      if (job.mode === 'blank' && num && tokens.length >= 4) {
+        var distract = shuffle(tokens.filter(function (t) { return t !== num[0]; })).slice(0, 3);
+        var opts = shuffle([num[0]].concat(distract));
+        quiz = {
+          type: 'blank', q: '빈칸에 들어갈 값은? ' + point.replace(num[0], '____'),
+          options: opts, answer: opts.indexOf(num[0]),
+          explain: '내 노트 「' + s.title + '」: ' + point, sourceQuote: s.quote || point
+        };
+      } else {
+        quiz = {
+          type: 'ox', q: '「' + s.title + '」 — ' + point, options: ['O', 'X'], answer: 0,
+          explain: '내 노트 「' + s.title + '」에 적힌 내용입니다.', sourceQuote: s.quote || point
+        };
+      }
+      quiz.id = uid('q'); quiz.noteId = s.id; quiz.origin = 'local'; quiz.angle = '내 노트 확인';
+      quiz.q = String(quiz.q).slice(0, 400); quiz.explain = String(quiz.explain).slice(0, 500);
+      quiz.sourceQuote = String(quiz.sourceQuote || '').slice(0, 400); quiz.createdAt = nowIso(); quiz.memoId = null;
+      deck.quizzes.push(quiz);
+      var key = 'q:' + deck.id + ':' + quiz.id;
+      db.srs[key] = newSrs(today(), 0);
+      created.push({ key: key, deckId: deck.id, kind: quizKind(quiz), refId: quiz.id });
+    });
+    decks.forEach(trimReviewQuizzes);
+    persist();
+    return created.length ? created : null;
   }
 
   /* 설정의 '사용 가능한 모델 불러오기' — 이 키에서 실제로 도는 모델만 목록에 답니다. */
@@ -2826,68 +2920,99 @@
      ============================================================ */
   function nextColor() { return db.decks.length % 5; }
 
-  function saveDraft() {
-    var a = ui.add, d = a.draft;
-    if (!d) return;
-    if (!d.notes.length && !d.cards.length && !d.quizzes.length) { toast('저장할 항목이 없어요.', true); return; }
-
-    var target = resolveTargetDeck();
+  function newDeckRecord(title, source) {
     var now = nowIso();
-    var created = target ? target : {
-      id: uid('deck'), title: String(d.title || '').trim().slice(0, 60) || '새 카테고리',
-      source: 'ai', color: nextColor(), createdAt: now, updatedAt: now,
+    return {
+      id: uid('deck'), title: String(title || '').trim().slice(0, 60) || '새 카테고리',
+      source: source || 'ai', color: nextColor(), createdAt: now, updatedAt: now,
       memos: [], notes: [], cards: [], quizzes: []
     };
-    if (!target) db.decks.push(created);
+  }
 
+  /* 2단계: 확인한 카테고리·지식 노트를 추가 AI 호출 없이 즉시 저장합니다. */
+  function saveKnowledgeConfirmed() {
+    var a = ui.add, d = a.interp;
+    if (!d) return;
+    var sel = a.interpCat || '__auto';
+    var now = nowIso();
+    var deck = null;
+    if (sel !== '__auto' && sel !== '__new') deck = deckById(sel);
+    if (!deck && sel === '__auto' && d.categoryMode === 'existing') deck = deckById(d.categoryId);
+    if (!deck) {
+      var t = (a.interpNewTitle || '').trim() || (d.categoryMode === 'new' ? d.title : '') || '새 카테고리';
+      deck = newDeckRecord(t, 'ai');
+      db.decks.push(deck);
+    }
+
+    var text = String(a.text || '').trim().slice(0, 40000);
     var memoId = uid('m');
-    created.memos.push({
+    deck.memos.push({
       id: memoId,
-      title: String(d.memoTitle || '').trim().slice(0, 60) || ('메모 ' + (created.memos.length + 1)),
+      title: String(a.memoTitle || d.memoTitle || '').trim().slice(0, 60) || ('메모 ' + (deck.memos.length + 1)),
       summary: String(d.summary || '').trim().slice(0, 400),
-      understood: String(d.understood || '').trim().slice(0, 800),
-      text: String(a.text || '').trim().slice(0, 40000),
+      understood: String(a.interpText || '').trim().slice(0, 900),
+      text: text,
       addedAt: now
     });
 
-    var newKeys = [];
-    d.notes.forEach(function (n) {
-      if (!n.title || !n.lines || !n.lines.length) return;
-      var note = { id: uid('n'), title: String(n.title).slice(0, 60), lines: n.lines.filter(Boolean).slice(0, 8), sourceQuote: String(n.sourceQuote || '').slice(0, 400), memoId: memoId, createdAt: now };
-      created.notes.push(note);
-      newKeys.push('n:' + created.id + ':' + note.id);
-    });
-    d.cards.forEach(function (c) {
-      if (!c.front || !c.back) return;
-      var card = { id: uid('c'), front: String(c.front).slice(0, 300), back: String(c.back).slice(0, 600), sourceQuote: String(c.sourceQuote || '').slice(0, 400), memoId: memoId, createdAt: now };
-      created.cards.push(card);
-      newKeys.push('c:' + created.id + ':' + card.id);
-    });
-    d.quizzes.forEach(function (q) {
-      var type = quizKind(q);
-      var quiz = {
-        id: uid('q'), type: type, q: String(q.q).slice(0, 400), options: (q.options || []).slice(),
-        answer: q.answer, explain: String(q.explain || '').slice(0, 500),
-        sourceQuote: String(q.sourceQuote || '').slice(0, 400), memoId: memoId, origin: 'memo', createdAt: now
+    var created = 0;
+    (a.noteDraft || []).forEach(function (n) {
+      var title = String((n && n.title) || '').trim();
+      if (!title) return;
+      var keyPoints = splitLines(Array.isArray((n && n.keyPoints)) ? n.keyPoints.join('\n') : String((n && n.keyPoints) || '')).slice(0, 8);
+      var lines = keyPoints.length ? keyPoints.map(autoBlankLine) : ((n.lines || []).slice(0, 8));
+      if (!lines.length) return;
+      var note = {
+        id: uid('n'), title: title.slice(0, 60),
+        summary: String((n && n.summary) || '').trim().slice(0, 300),
+        keyPoints: keyPoints, lines: lines, sourceQuote: String((n && n.sourceQuote) || '').trim().slice(0, 400),
+        memoId: memoId, createdAt: now
       };
-      created.quizzes.push(quiz);
-      newKeys.push('q:' + created.id + ':' + quiz.id);
+      deck.notes.push(note);
+      db.srs['n:' + deck.id + ':' + note.id] = newSrs(today(), 0);
+      created += 1;
     });
-    newKeys.forEach(function (k) { db.srs[k] = newSrs(today(), 0); });
-    created.updatedAt = now;
+    deck.updatedAt = now;
     persist();
 
-    var added = newKeys.length;
-    var merged = !!target;
     ui.add = blankAdd();
-    ui.deckId = created.id;
+    ui.deckId = deck.id;
     ui.seg = 'notes';
     ui.revealed = {};
     ui.view = 'deck';
     render();
     screenEl.scrollTop = 0;
-    replaceNav();   // 저장 후에는 지식 탭으로 돌아가도록 항목을 덮어씁니다
-    toast((merged ? '「' + created.title + '」에 ' : '「' + created.title + '」을 만들고 ') + added + '개 항목을 쌓았어요');
+    replaceNav();
+    toast('「' + deck.title + '」에 메모 1개 · 지식 노트 ' + created + '개를 저장했어요');
+  }
+
+  /* AI 없이 원문 메모만 골라 둔 카테고리에 바로 쌓습니다. */
+  function quickSaveMemo() {
+    var a = ui.add;
+    var text = String(a.text || '').trim();
+    if (text.length < 5) { toast('메모를 5자 이상 입력해 주세요.', true); return; }
+    var now = nowIso();
+    var deck = a.quickDeck && a.quickDeck !== '__new' ? deckById(a.quickDeck) : null;
+    if (!deck) {
+      var title = (a.title || '').trim() || splitLines(text)[0] || '새 카테고리';
+      deck = newDeckRecord(title.slice(0, 60), 'manual');
+      db.decks.push(deck);
+    }
+    deck.memos.push({
+      id: uid('m'),
+      title: ((a.title || '').trim() || splitLines(text)[0] || '메모').slice(0, 60),
+      summary: '', understood: '', text: text.slice(0, 40000), addedAt: now
+    });
+    deck.updatedAt = now;
+    persist();
+    ui.add = blankAdd();
+    ui.deckId = deck.id;
+    ui.seg = 'memos';
+    ui.view = 'deck';
+    render();
+    screenEl.scrollTop = 0;
+    replaceNav();
+    toast('원문 메모를 「' + deck.title + '」에 바로 저장했어요');
   }
 
   function saveDirectCard() {
@@ -3130,10 +3255,28 @@
       case 'start-deck-mixed': startSession({ mode: 'deck', deckId: el.getAttribute('data-deck') }); break;
       case 'start-deck-cards': startSession({ mode: 'cards', deckId: el.getAttribute('data-deck') }); break;
       case 'start-deck-quiz': startSession({ mode: 'quiz', deckId: el.getAttribute('data-deck') }); break;
+      case 'start-review-all': startReview('all'); break;
+      case 'start-review-deck': startReview(el.getAttribute('data-deck') || 'all'); break;
 
-      case 'variant-all': startVariantGen('all'); break;
-      case 'variant-deck': startVariantGen(el.getAttribute('data-deck') || 'all'); break;
-      case 'gen-retry': startVariantGen((ui.gen && ui.gen.scope) || 'all'); break;
+      case 'variant-all': startReview('all'); break;
+      case 'variant-deck': startReview(el.getAttribute('data-deck') || 'all'); break;
+      case 'gen-retry': startReview((ui.gen && ui.gen.scope) || 'all'); break;
+      case 'open-note': {
+        var nd = el.getAttribute('data-deck');
+        var nid = el.getAttribute('data-id');
+        var preNote = uiSnapshot();
+        if (ui.view === 'library') {
+          ui.deckId = nd; ui.seg = 'notes'; ui.revealed = {}; ui.view = 'deck';
+          render(); screenEl.scrollTop = 0; pushNav(preNote);
+        } else {
+          ui.deckId = nd; ui.seg = 'notes'; render();
+        }
+        setTimeout(function () {
+          var card = document.querySelector('[data-note="' + nid + '"]');
+          if (card && card.scrollIntoView) card.scrollIntoView({ block: 'center' });
+        }, 60);
+        break;
+      }
 
       case 'flip': {
         var s = ui.session;
@@ -3202,12 +3345,15 @@
         break;
       }
       case 'extract': runInterpret(); break;
-      case 'confirm-go': runGenerate(); break;
+      case 'confirm-go': saveKnowledgeConfirmed(); break;
+      case 'save-knowledge': saveKnowledgeConfirmed(); break;
+      case 'quick-save': quickSaveMemo(); break;
       case 'interp-back':
         ui.add.stage = 'form';
         ui.add.step = 0;
         ui.add.error = '';
         ui.add.interp = null;
+        ui.add.noteDraft = [];
         render();
         screenEl.scrollTop = 0;
         replaceNav();
@@ -3218,7 +3364,7 @@
         render();
         replaceNav();
         break;
-      case 'save-preview': saveDraft(); break;
+      case 'save-preview': saveKnowledgeConfirmed(); break;
       case 'save-direct': saveDirectCard(); break;
       case 'prev-del': {
         var g = el.getAttribute('data-group'), ix = Number(el.getAttribute('data-idx'));
@@ -3396,6 +3542,7 @@
 
     /* 병원 검색·기록 입력은 다시 그리지 않고 상태만 갱신 (커서 유지) */
     if (el.id === 'hospSearch') { ui.hosSearch = el.value; applyHospFilter(); return; }
+    if (el.id === 'knowledgeSearch') { ui.knowledgeSearch = el.value; applyKnowledgeFilter(); return; }
     if (el.id === 'histSearch') { ui.histSearch = el.value; applyHistFilter(); return; }
     if (el.id === 'histBody') { ui.hist.body = el.value; return; }
     if (el.id === 'histDate') { ui.hist.date = el.value || today(); return; }
@@ -3407,6 +3554,15 @@
       var ib = el.getAttribute('data-i');
       if (ib === 'summary') { ui.add.interpText = el.value; syncConfirmCta(); return; }
       if (ib === 'newTitle') { ui.add.interpNewTitle = el.value; syncConfirmCta(); return; }
+      if (ib === 'memoTitle') { ui.add.memoTitle = el.value; return; }
+      var dn = el.getAttribute('data-n');
+      if (dn && ui.add.noteDraft) {
+        var parts = String(dn).split('.');
+        var idx = Number(parts[0]), field = parts[1];
+        var nd = ui.add.noteDraft[idx];
+        if (nd) nd[field] = field === 'keyPoints' ? String(el.value || '').split('\n') : el.value;
+        return;
+      }
     }
     if (bind) {
       if (bind === 'apiKey') return;        // 저장 버튼으로만 반영
@@ -3417,6 +3573,8 @@
         if (cc) cc.textContent = String(el.value.length);
         var btn = document.querySelector('[data-act="extract"]');
         if (btn) btn.disabled = !(apiKey && el.value.trim().length >= 30);
+        var qb = document.querySelector('[data-act="quick-save"]');
+        if (qb) qb.disabled = el.value.trim().length < 5;
       }
       return;
     }
@@ -3499,88 +3657,37 @@
     }
   });
 
-  /* 자료 해석 실행 (1단계) */
+  /* 1단계: AI를 딱 한 번 호출해 카테고리 배정 + 요약 + 지식 노트를 받습니다(카드·퀴즈 없음). */
   function runInterpret() {
     if (offlineBlocked()) return;
     var a = ui.add;
-    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
-    if (a.text.trim().length < 30) { toast('자료를 30자 이상 입력해 주세요.', true); return; }
-    a.stage = 'interpreting'; a.step = 0; a.error = ''; a.interp = null; a.draft = null;
+    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요. 키 없이도 [AI 없이 그대로 저장]으로 원문을 쌓을 수 있어요.', true); return; }
+    if (a.text.trim().length < 30) { toast('메모를 30자 이상 입력해 주세요.', true); return; }
+    a.stage = 'interpreting'; a.step = 0; a.error = ''; a.interp = null; a.noteDraft = [];
     render();
     screenEl.scrollTop = 0;
     var timers = [];
-    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 1; render(); } }, 1200));
-    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 2; render(); } }, 2800));
+    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 1; render(); } }, 1000));
+    timers.push(setTimeout(function () { if (a.stage === 'interpreting') { a.step = 2; render(); } }, 2400));
 
-    interpretMemo(a.text.trim(), a.title.trim()).then(function (interp) {
+    studyMemo(a.text.trim(), a.title.trim()).then(function (interp) {
       timers.forEach(clearTimeout);
       a.interp = interp;
       a.interpText = interp.understoodSummary;
       a.interpCat = '__auto';
       a.interpNewTitle = interp.categoryMode === 'new' ? interp.title : '';
+      a.memoTitle = interp.memoTitle;
+      a.noteDraft = clone(interp.notes);
       a.stage = 'confirm';
       a.error = '';
       render();
       screenEl.scrollTop = 0;
-      replaceNav();   // 추가 화면 안에서는 한 항목만 — 뒤로가기는 들어온 화면(지식 탭)으로
-      toast('AI 해석을 확인해 주세요. 고친 내용으로 문제를 만듭니다.');
+      replaceNav();
+      toast('AI 정리를 확인해 주세요. 저장은 추가 호출 없이 바로 됩니다.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
       a.stage = 'form';
-      a.error = err && err.message ? err.message : '해석에 실패했어요.';
-      render();
-      replaceNav();
-      toast(a.error, true);
-    });
-  }
-
-  /* 2단계: 확인·수정한 내용으로 노트·카드·퀴즈 생성 */
-  function runGenerate() {
-    if (offlineBlocked()) return;
-    var a = ui.add, d = a.interp;
-    if (!d) { return; }
-    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
-    var summary = String(a.interpText || '').trim();
-    if (summary.length < 5) { toast('AI가 이해한 내용을 확인해 주세요.', true); return; }
-    var sel = a.interpCat || '__auto';
-    var newTitle = String(a.interpNewTitle || '').trim();
-    if (sel === '__new' && !newTitle) { toast('새 카테고리 이름을 입력해 주세요.', true); return; }
-    if (sel !== '__auto' && sel !== '__new' && !deckById(sel)) sel = '__auto';
-
-    var confirmed = {
-      summary: summary,
-      categoryMode: sel === '__auto' ? 'auto' : (sel === '__new' ? 'new' : 'existing'),
-      categoryId: sel !== '__auto' && sel !== '__new' ? sel : '',
-      categoryTitle: sel === '__new' ? newTitle.slice(0, 60) : ''
-    };
-
-    a.targetSel = sel === '__auto' ? '__auto' : (sel === '__new' ? '__new' : sel);
-    a.stage = 'loading'; a.step = 0; a.error = '';
-    render();
-    screenEl.scrollTop = 0;
-    var timers = [];
-    timers.push(setTimeout(function () { if (a.stage === 'loading') { a.step = 1; render(); } }, 1400));
-    timers.push(setTimeout(function () { if (a.stage === 'loading') { a.step = 2; render(); } }, 3400));
-
-    generateFromMemo(a.text.trim(), a.title.trim(), confirmed).then(function (draft) {
-      timers.forEach(clearTimeout);
-      if (confirmed.categoryMode === 'new') draft.title = confirmed.categoryTitle || draft.title;
-      if (confirmed.categoryMode === 'existing' && !draft.categoryId) {
-        draft.categoryMode = 'existing';
-        draft.categoryId = confirmed.categoryId;
-        draft.title = deckById(confirmed.categoryId).title;
-      }
-      a.draft = draft;
-      a.stage = 'preview';
-      a.error = '';
-      render();
-      screenEl.scrollTop = 0;
-      replaceNav();
-      toast('AI가 ' + (draft.notes.length + draft.cards.length + draft.quizzes.length) + '개 항목을 만들었어요. 확인 후 저장하세요.');
-    }).catch(function (err) {
-      timers.forEach(clearTimeout);
-      a.stage = 'confirm';
-      a.error = err && err.message ? err.message : '생성에 실패했어요.';
+      a.error = err && err.message ? err.message : 'AI 정리에 실패했어요.';
       render();
       replaceNav();
       toast(a.error, true);
@@ -3589,7 +3696,7 @@
 
   /* 확인 화면 CTA 활성 상태만 갱신 (입력 중 다시 그리지 않음) */
   function syncConfirmCta() {
-    var btn = document.querySelector('[data-act="confirm-go"]');
+    var btn = document.querySelector('[data-act="save-knowledge"]');
     if (!btn) return;
     var a = ui.add;
     var sel = a.interpCat || '__auto';
@@ -3597,28 +3704,38 @@
     btn.disabled = !ok;
   }
 
-  /* 새 각도로 출제 실행 */
-  function startVariantGen(scope) {
-    if (offlineBlocked()) return;
-    if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
+  /* v2.0.0 복습 시작 — 저장된 지식 전체(또는 카테고리)에서 매번 새 문제.
+     AI가 없거나 외부 전송 차단 모드면 저장된 노트로 로컬 문제를 만들어 복습합니다. */
+  function startReview(scope) {
+    var sc = scope || 'all';
+    var deck = sc !== 'all' ? deckById(sc) : null;
     if (!hasKnowledge()) { toast('먼저 내 업무 메모를 추가해 주세요.', true); return; }
+
+    if (offlineMode() || !apiKey) {
+      var items = localReviewQuestions(sc);
+      if (!items) return;
+      startSession({ mode: 'review', items: items, scope: sc, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
+      toast((offlineMode() ? '외부 전송 차단 모드 — ' : '키 없이 ') + '저장된 지식으로 ' + items.length + '문제를 만들었어요.');
+      return;
+    }
+
     var pre = uiSnapshot();
     var inInner = ui.view === 'gen' || ui.view === 'study';
     ui.session = null;
-    ui.gen = { scope: scope || 'all', step: 0, stage: 'loading', error: '' };
+    ui.gen = { scope: sc, step: 0, stage: 'loading', error: '' };
     ui.view = 'gen';
     if (modalEl) modalEl.innerHTML = '';
     render();
     screenEl.scrollTop = 0;
     if (inInner) replaceNav(); else pushNav(pre);
     var timers = [];
-    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 1; render(); } }, 1500));
-    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 2; render(); } }, 3600));
+    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 1; render(); } }, 1100));
+    timers.push(setTimeout(function () { if (ui.gen && ui.gen.stage === 'loading') { ui.gen.step = 2; render(); } }, 2800));
 
-    generateVariants(scope || 'all').then(function (items) {
+    generateReviewQuestions(sc).then(function (items) {
       timers.forEach(clearTimeout);
-      startSession({ mode: 'variant', items: items, scope: scope || 'all', title: '새 각도 출제' });
-      toast('새 각도로 ' + items.length + '문제를 만들었어요.');
+      startSession({ mode: 'review', items: items, scope: sc, title: deck ? deck.title + ' 복습' : '전체 지식 복습' });
+      toast('저장된 지식에서 ' + items.length + '문제를 새로 만들었어요.');
     }).catch(function (err) {
       timers.forEach(clearTimeout);
       if (!ui.gen) return;
@@ -3627,6 +3744,9 @@
       render();
     });
   }
+
+  /* 예전 버튼 이름과 호환 */
+  function startVariantGen(scope) { startReview(scope); }
 
   /* ============================================================
      v1.4.0 병원별 히스토리
@@ -4224,6 +4344,7 @@
     screenEl.innerHTML = html;
     if (ui.view === 'hospitals') applyHospFilter();
     if (ui.view === 'hospital') applyHistFilter();
+    if (ui.view === 'library') applyKnowledgeFilter();
     screenEl.classList.toggle('no-tabs', TAB_VIEWS.indexOf(ui.view) < 0);
     renderTabbar();
   }
@@ -4261,12 +4382,21 @@
         variants += d.quizzes.filter(function (q) { return q.origin === 'variant'; }).length;
       });
       var hp = hospitalById(ui.hosId);
+      var noteTotal = 0;
+      db.decks.forEach(function (d) { noteTotal += (d.notes || []).length; });
+      var reviewQuizzes = 0;
+      db.decks.forEach(function (d) { reviewQuizzes += (d.quizzes || []).filter(function (q) { return q.origin === 'review'; }).length; });
       return {
         view: ui.view, decks: db.decks.length, due: dueItems().length,
         todayDone: todayStat().done, hasKey: !!apiKey, model: settings.model,
         models: dynamicModels.slice(0, 80), modelNotice: modelNotice, lastToast: lastToast,
         modelOptions: mergedModels(),
         memos: memos, quizzes: quizzes, variants: variants,
+        notes: noteTotal, reviewQuizzes: reviewQuizzes,
+        knowledgeFilter: ui.knowledgeSearch || '',
+        visibleNotes: document.querySelectorAll ? document.querySelectorAll('.hub-note:not([hidden])').length : 0,
+        noteDraft: (ui.add.noteDraft || []).length,
+        hint: '',
         hospitals: db.hospitals.length,
         histories: histTotal(),
         hospital: hp ? { id: hp.id, name: hp.name, dept: hp.dept, histories: hp.history.length } : null,
@@ -4283,9 +4413,12 @@
         offlineMode: offlineMode(), privacyMask: maskOn(),
         keyDisplay: apiKey ? dispMasked(apiKey) : '',
         interpQuestion: ui.add.interp ? (ui.add.interp.clarificationQuestion || '') : '',
-        session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null
+        session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null,
+        gen: ui.gen ? { scope: ui.gen.scope, stage: ui.gen.stage, error: ui.gen.error || '' } : null
       };
     },
+    setAiTimeout: function (ms) { AI_TIMEOUT_MS = Number(ms) || AI_TIMEOUT_MS; return AI_TIMEOUT_MS; },
+    getAiTimeout: function () { return AI_TIMEOUT_MS; },
     storageKey: DB_KEY,
     version_: APP_VERSION
   };
