@@ -553,3 +553,6 @@ a{color:var(--indigo-dark)}
 .hi-foot{display:flex; align-items:center; gap:4px; font-size:10px; font-weight:750; color:var(--slate-400); margin-top:9px}
 .dialog.wide{max-width:380px; max-height:88vh; overflow-y:auto}
 .hi-todos .tdate{display:none}
+.hi-top .hi-date{flex:1 1 auto; min-width:0}
+.hi-top .ed-link{margin-left:0}
+.hi-top .ed-link.del{background:var(--red-soft); border-color:var(--red-line); color:#991B1B; display:inline-flex; align-items:center; padding:3px 6px}

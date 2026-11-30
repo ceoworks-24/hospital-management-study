@@ -743,6 +743,7 @@ def main():
         check('카드: 본문', '병상 가동률 82%' in pg.inner_text('.hitem'))
         check('카드: 할 일 체크박스 2개', pg.locator('.hitem .chk').count() == 2, pg.locator('.hitem .chk').count())
         check('카드: 저장 방식 표시', '바로 저장' in pg.inner_text('.hitem'))
+        check('카드: 수정·삭제 버튼', pg.locator('.hitem [data-act="hist-edit"]').count() == 1 and pg.locator('.hitem [data-act="hist-del"]').count() == 1)
         check('미완료 할 일 2개 집계', st['hospTodos'] == 2, st)
 
         # 할 일 모아보기에서 체크
@@ -892,7 +893,13 @@ def main():
         pg.wait_for_timeout(350)
         check('새로고침 후 기록 유지', pg.locator('.hitem').count() == 2, pg.locator('.hitem').count())
 
-        # 기록 삭제
+        # 기록 삭제 (카드에서 바로)
+        pg.locator('.hitem [data-act="hist-del"]').first.click()
+        pg.wait_for_timeout(300)
+        check('카드 삭제 확인창', pg.locator('.dialog').count() == 1)
+        pg.click('.dialog [data-act="dialog-cancel"]')
+        pg.wait_for_timeout(300)
+        check('삭제 취소 시 기록 유지', state(pg)['histories'] == 2, state(pg)['histories'])
         pg.locator('.hitem [data-act="hist-edit"]').first.click()
         pg.wait_for_timeout(300)
         pg.click('[data-act="hist-edit-del"]')

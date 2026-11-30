@@ -2367,6 +2367,7 @@
       case 'hist-ai-cancel': ui.histAi = null; renderKeepScroll(); break;
       case 'hist-ai-save': saveHistAi(); break;
       case 'hist-edit': openHistEdit(el.getAttribute('data-id')); break;
+      case 'hist-del': deleteHistCard(el.getAttribute('data-hosp'), el.getAttribute('data-id')); break;
       case 'hist-edit-save': saveHistEdit(); break;
       case 'hist-edit-cancel': ui.histEdit = null; modalEl.innerHTML = ''; renderKeepScroll(); break;
       case 'hist-edit-del': deleteHistEntry(); break;
@@ -2918,7 +2919,8 @@
     var h = '<article class="hitem fade-in" data-tag="' + esc(en.tag) + '" data-search="' + esc(histSearchText(en)) + '">' +
       '<div class="hi-top"><span class="htag ' + (HOSP_TAG_CLASS[en.tag] || 'etc') + '">' + esc(en.tag) + '</span>' +
         '<span class="hi-date">' + esc(en.date) + ' · ' + esc(dateLabel(en.date)) + '</span>' +
-        '<button class="ed-link" data-act="hist-edit" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 수정">수정</button></div>' +
+        '<button class="ed-link" data-act="hist-edit" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 수정">수정</button>' +
+        '<button class="ed-link del" data-act="hist-del" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 삭제">' + icon('trash', 12) + '</button></div>' +
       '<p class="hi-body">' + esc(en.body) + '</p>';
     if ((en.todos || []).length) {
       h += '<div class="hi-todos">' + en.todos.map(function (t) { return todoLine({ hp: hp, entry: en, todo: t }, !!t.done); }).join('') + '</div>';
@@ -3108,6 +3110,24 @@
         toast('기록을 삭제했어요.');
       },
       onCancel: function () { openHistEdit(ed.id); }
+    });
+  }
+
+  function deleteHistCard(hospId, histId) {
+    var hp = hospitalById(hospId);
+    if (!hp) return;
+    var en = (hp.history || []).filter(function (x) { return x.id === histId; })[0];
+    if (!en) return;
+    confirmDialog({
+      title: '이 기록을 삭제할까요?',
+      message: dateLabel(en.date) + ' · ' + esc(en.tag) + ' 기록과 연결된 할 일이 함께 지워집니다. 되돌릴 수 없어요.',
+      ok: '삭제', danger: true,
+      onOk: function () {
+        hp.history = hp.history.filter(function (x) { return x.id !== histId; });
+        persist();
+        renderKeepScroll();
+        toast('기록을 삭제했어요.');
+      }
     });
   }
 
