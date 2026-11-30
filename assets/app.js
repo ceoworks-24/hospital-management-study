@@ -2658,7 +2658,9 @@
 
     (Array.isArray(raw.notes) ? raw.notes : []).slice(0, 3).forEach(function (n) {
       if (!n) return;
-      var keyPoints = (Array.isArray(n.keyPoints) ? n.keyPoints : []).map(function (p) { return String(p || '').trim(); }).filter(Boolean).slice(0, 6);
+      /* v2.2.2: 스키마 없이 받은 응답이 배열 대신 문자열(줄바꿈·불릿)이어도 받아 줍니다. */
+      var kpSrc = Array.isArray(n.keyPoints) ? n.keyPoints : splitLines(String(n.keyPoints || ''));
+      var keyPoints = kpSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim(); }).filter(Boolean).slice(0, 6);
       var lines = (Array.isArray(n.lines) ? n.lines : []).map(function (l) { return String(l || '').trim(); }).filter(Boolean).slice(0, 8);
       var title = String(n.title || '').trim().slice(0, 60);
       if (!title || (!keyPoints.length && !lines.length)) return;
@@ -2706,7 +2708,8 @@
       var t = String(v.type || '').toLowerCase();
       var type = t === 'ox' ? 'ox' : t === 'scenario' ? 'scenario' :
         (t === 'blank' || t === 'fill' || t === 'cloze' || t.indexOf('빈칸') >= 0) ? 'blank' : 'mc';
-      var opts = Array.isArray(v.options) ? v.options.map(function (o) { return String(o).trim(); }).filter(Boolean) : [];
+      var optSrc = Array.isArray(v.options) ? v.options : String(v.options || '').split(/\n|\|/);
+      var opts = optSrc.map(function (o) { return String(o).replace(/^\d+[.)]\s*/, '').trim(); }).filter(Boolean);
       var ans = v.answer;
       if (type === 'ox') {
         opts = ['O', 'X'];
@@ -4763,9 +4766,8 @@
     if (!summary) summary = String(memo || '').trim().slice(0, 2000);
     var title = String(raw.title || '').trim().slice(0, 80);
     if (!title) title = summary.split(/[.\n]/)[0].trim().slice(0, 40);
-    var points = Array.isArray(raw.keyPoints)
-      ? raw.keyPoints.map(function (p) { return String(p || '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8)
-      : [];
+    var pointSrc = Array.isArray(raw.keyPoints) ? raw.keyPoints : splitLines(String(raw.keyPoints || ''));
+    var points = pointSrc.map(function (p) { return String(p || '').replace(/^[-•*]\s*/, '').trim().slice(0, 200); }).filter(Boolean).slice(0, 8);
     return {
       hospId: hp ? hp.id : '',
       name: hp ? hp.name : name,
