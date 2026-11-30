@@ -556,3 +556,44 @@ a{color:var(--indigo-dark)}
 .hi-top .hi-date{flex:1 1 auto; min-width:0}
 .hi-top .ed-link{margin-left:0}
 .hi-top .ed-link.del{background:var(--red-soft); border-color:var(--red-line); color:#991B1B; display:inline-flex; align-items:center; padding:3px 6px}
+
+/* ---------- v1.5.0: 보안 (PIN 잠금 · 오프라인 배지 · 암호화 백업) ---------- */
+.iconbtn.xs{width:32px; height:32px; border-radius:10px}
+.iconbtn.plain.xs{border:0; background:none}
+.iconbtn.on{background:var(--indigo-soft); color:var(--indigo-dark)}
+.badge-offline{
+  display:inline-flex; align-items:center; gap:4px; flex:none;
+  font-size:9.5px; font-weight:820; letter-spacing:-0.01em; padding:4px 7px; border-radius:99px;
+  background:var(--teal-soft); color:var(--teal); border:1px solid var(--teal-line); white-space:nowrap;
+}
+body.is-locked{background:#0F172A}
+#lock-root{display:none}
+#lock-root.show{display:block}
+.lockwrap{
+  position:fixed; inset:0; z-index:300; overflow-y:auto;
+  display:flex; flex-direction:column; align-items:center; justify-content:center;
+  padding:28px 26px calc(22px + env(safe-area-inset-bottom,0px));
+  background:radial-gradient(720px 420px at 50% -8%, #312E81 0%, rgba(49,46,129,0) 62%), linear-gradient(165deg,#0F172A 0%, #1E293B 60%, #1E1B4B 100%);
+  color:#fff; text-align:center;
+}
+.lockbrand{font-size:11px; font-weight:800; letter-spacing:.08em; color:rgba(255,255,255,.5)}
+.lockic{width:54px; height:54px; border-radius:17px; background:rgba(255,255,255,.1); border:1px solid rgba(255,255,255,.18); display:grid; place-items:center; margin:16px auto 13px}
+.lockwrap h2{margin:0 0 6px; font-size:20px; font-weight:850; letter-spacing:-.035em}
+.lockdesc{margin:0; font-size:12px; font-weight:600; color:rgba(255,255,255,.58); line-height:1.5}
+.pindots{display:flex; justify-content:center; gap:12px; margin:20px 0 4px}
+.pindot{width:14px; height:14px; border-radius:50%; border:1.6px solid rgba(255,255,255,.42); transition:background .14s, border-color .14s}
+.pindot.on{background:#fff; border-color:#fff}
+.lockerr{min-height:17px; margin:8px 0 2px; font-size:11.5px; font-weight:700; color:#FCA5A5; line-height:1.45}
+.keypad{display:grid; grid-template-columns:repeat(3,1fr); gap:9px; width:100%; max-width:300px; margin-top:6px}
+.pinkey{
+  height:54px; border-radius:15px; border:1px solid rgba(255,255,255,.15);
+  background:rgba(255,255,255,.07); color:#fff; font-size:20px; font-weight:750; font-family:inherit; cursor:pointer;
+  transition:background .12s, transform .1s;
+}
+.pinkey:active{transform:scale(.96); background:rgba(255,255,255,.18)}
+.pinkey.ghostk{font-size:16px; color:rgba(255,255,255,.72)}
+.pinkey.okk{font-size:14px; font-weight:850; background:var(--indigo); border-color:var(--indigo)}
+.lockfoot{display:flex; align-items:center; justify-content:center; gap:5px; margin:16px 0 0; font-size:10.5px; font-weight:650; color:rgba(255,255,255,.45)}
+.formerr{min-height:15px; margin:6px 0 0; font-size:11.5px; font-weight:700; color:var(--red); line-height:1.45}
+/* 설정 설명문 안의 인라인 강조는 한 줄로 이어지게 */
+.set-row .tx span b{display:inline; font-size:inherit; margin:0; font-weight:780; color:var(--slate-700)}

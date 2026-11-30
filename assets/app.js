@@ -1,6 +1,16 @@
 /* 병원경영스터디 — 병원 경영 지식 교차학습 PWA
    단일 JS, 외부 CDN 의존 없음. 데이터는 localStorage, Gemini API 키도 localStorage에만 저장합니다.
 
+   v1.5.0 (보안 4종)
+   - 앱 PIN 잠금: 4~6자리 PIN을 SHA-256 해시로만 저장하고, PIN이 있으면 앱을 열 때 잠금 화면이 먼저 뜹니다(본문은 렌더 전이라 DOM에도 없음).
+     설정에서 설정·변경·해제, 앱바 자물쇠 버튼으로 즉시 잠금.
+   - 암호화 백업: PBKDF2-SHA-256(150,000회) + AES-GCM. 내보내기에서 암호화(권장)/평문을 고르고,
+     가져오기는 { encrypted: true } 파일을 감지해 비밀번호를 묻고 복호화합니다. 평문 백업도 그대로 복원됩니다.
+   - 외부 전송 차단(완전 오프라인) 모드: Gemini 호출 함수 진입부와 fetch 래퍼에서 외부 요청을 막습니다.
+     직접 만들기·바로 저장·저장된 자료 학습은 그대로 동작합니다.
+   - 민감정보 마스킹: 병원명·담당자·전화·이메일·사업자번호·주민번호 패턴과 본문 속 병원명을 표시 단계에서만 중간 *로 가립니다.
+     저장된 원본과 input/textarea 값은 건드리지 않습니다.
+
    v1.4.0
    - 병원별 히스토리: 하단 '병원' 탭에서 클라이언트 병원을 등록하고, 병원마다 방문·미팅·이슈·점검·과제 기록을 타임라인으로 축적
    - 기록은 '바로 저장'(API 키 없이 한 번에)과 'AI로 정리 후 저장'(날짜·구분·핵심 요약·할 일을 정리해 확인 화면에서 수정한 뒤 저장) 두 가지
@@ -16,7 +26,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.4.0';
+  var APP_VERSION = '1.5.0';
   var SCHEMA_VERSION = 2;
 
   /* ============================================================
@@ -92,6 +102,8 @@
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 10.5V17"/><path d="M12 7.4h.01"/>',
     lock: '<rect x="4.5" y="10" width="15" height="10" rx="2.5"/><path d="M8.5 10V7.5a3.5 3.5 0 0 1 7 0V10"/>',
     eye: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>',
+    eyeOff: '<path d="M2.5 12S6 5.5 12 5.5c1.7 0 3.2.5 4.6 1.3"/><path d="M20.4 9.4c.8 1 1.1 1.6 1.1 1.6S18 18.5 12 18.5c-1.4 0-2.6-.3-3.7-.8"/><path d="M4 4l16 16"/><path d="M9.9 10.2a3 3 0 0 0 4 4.2"/>',
+    shield: '<path d="M12 3l7.5 3.1V12c0 4.2-3 7.5-7.5 9-4.5-1.5-7.5-4.8-7.5-9V6.1z"/><path d="M9.1 12.2l2.2 2.2 3.6-3.8"/>',
     pencil: '<path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3z"/><path d="M13.5 6.5l4 4"/>',
     hospital: '<path d="M3.5 21h17"/><path d="M5.5 21V9.5L12 5l6.5 4.5V21"/><path d="M12 8.6v4.8M9.6 11h4.8"/><path d="M9.5 21v-4.4h5V21"/>',
     search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
@@ -143,8 +155,8 @@
   var API_KEY = 'hms.gemini.key';
   var DEFAULT_MODEL = 'gemini-2.5-flash';
 
-  var db = null;        // { version, decks, srs, log, daily }
-  var settings = { model: DEFAULT_MODEL };
+  var db = null;        // { version, decks, srs, log, daily, hospitals }
+  var settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false };
   var apiKey = '';
 
   function normalizeDeck(deck) {
@@ -164,14 +176,299 @@
     if (!db.daily) db.daily = {};
     if (!Array.isArray(db.hospitals)) db.hospitals = [];
     migrate();
-    try { settings = Object.assign({ model: DEFAULT_MODEL }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL }; }
+    try { settings = Object.assign({ model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch (e) { settings = { model: DEFAULT_MODEL, offlineOnly: false, privacyMask: false }; }
     apiKey = localStorage.getItem(API_KEY) || '';
+    pinRecord = readPinRecord();
   }
   function persist() {
     try { localStorage.setItem(DB_KEY, JSON.stringify(db)); }
     catch (e) { toast('저장 공간이 가득 찼어요. 설정에서 백업 후 정리해 주세요.', true); }
   }
   function persistSettings() { localStorage.setItem(SET_KEY, JSON.stringify(settings)); }
+
+  /* ============================================================
+     v1.5.0 보안 — PIN 잠금 · 암호화 백업 · 외부 전송 차단 · 민감정보 마스킹
+     ============================================================ */
+  var PIN_KEY = 'hms.pin.v1';
+  var PBKDF2_ITER = 150000;
+  var pinRecord = null;      // { hash, len, at } — PIN 평문은 어디에도 저장하지 않습니다.
+  var pinBuf = '';
+  var pinErr = '';
+  var pinBusy = false;
+  var locked = false;        // PIN이 있으면 boot에서 잠금 화면부터 시작
+  var pendingEncrypted = null;
+  var lockEl = document.getElementById('lock-root');
+  var nativeFetch = (typeof window !== 'undefined' && window.fetch) ? window.fetch.bind(window) : null;
+
+  function hasPin() { return !!pinRecord; }
+  function offlineMode() { return !!settings.offlineOnly; }
+  function maskOn() { return !!settings.privacyMask; }
+
+  function cryptoOk() {
+    return typeof crypto !== 'undefined' && !!crypto.subtle &&
+      typeof crypto.subtle.digest === 'function' && typeof crypto.subtle.importKey === 'function';
+  }
+  function hexOf(buf) {
+    var b = new Uint8Array(buf), s = '';
+    for (var i = 0; i < b.length; i++) s += ('0' + b[i].toString(16)).slice(-2);
+    return s;
+  }
+  function b64Of(bytes) {
+    var b = new Uint8Array(bytes), s = '';
+    for (var i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+    return btoa(s);
+  }
+  function b64Bytes(str) {
+    var raw = atob(String(str || ''));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function pinSalt(pin) { return 'hms-pin-v1:' + String(pin); }
+  function sha256Hex(text) {
+    if (!cryptoOk()) return Promise.reject(new Error('이 환경에서는 암호화 기능을 쓸 수 없어요. HTTPS 주소로 열어 주세요.'));
+    return crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text))).then(hexOf);
+  }
+
+  /* ---------- PIN 저장·검증 ---------- */
+  function readPinRecord() {
+    try {
+      var p = JSON.parse(localStorage.getItem(PIN_KEY) || 'null');
+      if (p && /^[0-9a-f]{64}$/.test(String(p.hash || '')) && Number(p.len) >= 4 && Number(p.len) <= 6) return p;
+    } catch (e) { /* 손상된 값은 없는 것으로 봅니다 */ }
+    return null;
+  }
+  function savePin(pin) {
+    return sha256Hex(pinSalt(pin)).then(function (hash) {
+      pinRecord = { hash: hash, len: String(pin).length, at: nowIso() };
+      try { localStorage.setItem(PIN_KEY, JSON.stringify(pinRecord)); } catch (e) {}
+      return pinRecord;
+    });
+  }
+  function removePin() {
+    pinRecord = null;
+    try { localStorage.removeItem(PIN_KEY); } catch (e) {}
+  }
+  function verifyPin(pin) {
+    if (!pinRecord) return Promise.resolve(true);
+    return sha256Hex(pinSalt(pin)).then(function (hash) { return hash === pinRecord.hash; });
+  }
+
+  /* ---------- 잠금 화면 ---------- */
+  function lockDotsHtml() {
+    var len = pinRecord ? Number(pinRecord.len) : 4, html = '';
+    for (var i = 0; i < len; i++) html += '<span class="pindot' + (i < pinBuf.length ? ' on' : '') + '"></span>';
+    return html;
+  }
+  function paintLock() {
+    if (!lockEl) return;
+    var len = pinRecord ? Number(pinRecord.len) : 4;
+    var keys = '';
+    for (var n = 1; n <= 9; n++) keys += '<button class="pinkey" data-act="pin-key" data-k="' + n + '">' + n + '</button>';
+    keys += '<button class="pinkey ghostk" data-act="pin-back" aria-label="한 자리 지우기">⌫</button>';
+    keys += '<button class="pinkey" data-act="pin-key" data-k="0">0</button>';
+    keys += '<button class="pinkey okk" data-act="pin-ok" aria-label="확인">확인</button>';
+    lockEl.innerHTML = '<div class="lockwrap">' +
+      '<div class="lockbrand">병원경영스터디</div>' +
+      '<div class="lockic">' + icon('lock', 26) + '</div>' +
+      '<h2>앱이 잠겨 있어요</h2>' +
+      '<p class="lockdesc">등록한 PIN ' + len + '자리를 입력해 주세요.</p>' +
+      '<div class="pindots" id="pinDots" aria-label="PIN 입력 ' + pinBuf.length + ' / ' + len + '">' + lockDotsHtml() + '</div>' +
+      '<p class="lockerr" id="lockErr">' + esc(pinErr) + '</p>' +
+      '<div class="keypad">' + keys + '</div>' +
+      '<p class="lockfoot">' + icon('shield', 12) + ' PIN은 SHA-256 해시로만 이 기기에 저장됩니다</p>' +
+      '</div>';
+  }
+  function updatePinDots() {
+    var el = document.getElementById('pinDots');
+    if (!el) return;
+    var len = pinRecord ? Number(pinRecord.len) : 4;
+    el.innerHTML = lockDotsHtml();
+    el.setAttribute('aria-label', 'PIN 입력 ' + pinBuf.length + ' / ' + len);
+  }
+  function showLock() {
+    if (!hasPin() || !lockEl) return;
+    locked = true;
+    pinBuf = '';
+    pinErr = '';
+    screenEl.innerHTML = '';
+    tabbarEl.innerHTML = '';
+    modalEl.innerHTML = '';
+    ui.session = null;
+    ui.gen = null;
+    var appEl = document.getElementById('app');
+    if (appEl) appEl.style.visibility = 'hidden';
+    document.body.classList.add('is-locked');
+    lockEl.classList.add('show');
+    paintLock();
+  }
+  function hideLock() {
+    locked = false;
+    pinBuf = '';
+    pinErr = '';
+    if (lockEl) { lockEl.innerHTML = ''; lockEl.classList.remove('show'); }
+    document.body.classList.remove('is-locked');
+    var appEl = document.getElementById('app');
+    if (appEl) appEl.style.visibility = '';
+    render();
+    screenEl.scrollTop = 0;
+  }
+  function pinKey(k) {
+    if (!pinRecord) return;
+    var len = Number(pinRecord.len);
+    if (pinBuf.length >= len) return;
+    pinBuf += String(k);
+    pinErr = '';
+    var errEl = document.getElementById('lockErr');
+    if (errEl) errEl.textContent = '';
+    updatePinDots();
+    if (pinBuf.length === len) tryUnlock();
+  }
+  function pinBack() {
+    if (!pinBuf.length) return;
+    pinBuf = pinBuf.slice(0, -1);
+    updatePinDots();
+  }
+  function tryUnlock() {
+    if (!pinRecord || pinBusy) return;
+    if (pinBuf.length !== Number(pinRecord.len)) return;
+    pinBusy = true;
+    verifyPin(pinBuf).then(function (ok) {
+      pinBusy = false;
+      if (ok) { hideLock(); toast('잠금을 풀었어요.'); return; }
+      pinBuf = '';
+      pinErr = 'PIN이 맞지 않아요. 다시 입력해 주세요.';
+      paintLock();
+    }).catch(function (e) {
+      pinBusy = false;
+      pinBuf = '';
+      pinErr = e && e.message ? e.message : 'PIN을 확인하지 못했어요.';
+      paintLock();
+    });
+  }
+
+  /* ---------- 외부 전송 차단 ---------- */
+  function offlineBlocked() {
+    if (!offlineMode()) return false;
+    toast('외부 전송 차단 모드가 켜져 있어요. 외부 AI 호출은 보내지 않습니다.', true);
+    return true;
+  }
+  function netFetch(url, init) {
+    if (offlineMode()) return Promise.reject(new Error('외부 전송 차단 모드예요. 외부 요청을 보내지 않았습니다.'));
+    return nativeFetch ? nativeFetch(url, init) : fetch(url, init);
+  }
+  /* 다른 코드가 fetch를 직접 불러도 외부 도메인으로는 나가지 않게 한 번 더 막습니다. */
+  function installNetGuard() {
+    if (!nativeFetch) return;
+    window.fetch = function (input, init) {
+      var url = '';
+      try { url = typeof input === 'string' ? input : (input && input.url) || ''; } catch (e) {}
+      if (offlineMode() && url) {
+        var abs = null;
+        try { abs = new URL(url, location.href); } catch (e) { abs = null; }
+        if (abs && abs.origin !== location.origin) {
+          return Promise.reject(new Error('외부 전송 차단 모드: 외부 요청을 보내지 않았습니다.'));
+        }
+      }
+      return nativeFetch(input, init);
+    };
+  }
+
+  /* ---------- 암호화 백업 (PBKDF2 + AES-GCM) ---------- */
+  function deriveAesKey(pw, salt, iter) {
+    return crypto.subtle.importKey('raw', new TextEncoder().encode(String(pw)), 'PBKDF2', false, ['deriveKey'])
+      .then(function (base) {
+        return crypto.subtle.deriveKey(
+          { name: 'PBKDF2', salt: salt, iterations: iter || PBKDF2_ITER, hash: 'SHA-256' },
+          base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']
+        );
+      });
+  }
+  function encryptBackup(payload, pw) {
+    if (!cryptoOk()) return Promise.reject(new Error('이 환경에서는 암호화를 쓸 수 없어요. HTTPS 주소로 열어 주세요.'));
+    var salt = crypto.getRandomValues(new Uint8Array(16));
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    return deriveAesKey(pw, salt, PBKDF2_ITER).then(function (key) {
+      return crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, new TextEncoder().encode(JSON.stringify(payload)));
+    }).then(function (ct) {
+      return {
+        encrypted: true, version: 1,
+        app: 'hospital-management-study', appVersion: APP_VERSION, exportedAt: nowIso(),
+        kdf: 'PBKDF2-SHA-256', iterations: PBKDF2_ITER, cipher: 'AES-GCM',
+        salt: b64Of(salt), iv: b64Of(iv), data: b64Of(ct)
+      };
+    });
+  }
+  function decryptBackup(box, pw) {
+    if (!cryptoOk()) return Promise.reject(new Error('이 환경에서는 암호화를 쓸 수 없어요. HTTPS 주소로 열어 주세요.'));
+    var salt, iv, data;
+    try { salt = b64Bytes(box.salt); iv = b64Bytes(box.iv); data = b64Bytes(box.data); }
+    catch (e) { return Promise.reject(new Error('암호화 백업 파일 형식이 올바르지 않아요.')); }
+    return deriveAesKey(pw, salt, Number(box.iterations) || PBKDF2_ITER).then(function (key) {
+      return crypto.subtle.decrypt({ name: 'AES-GCM', iv: iv }, key, data);
+    }).then(function (buf) {
+      return JSON.parse(new TextDecoder().decode(buf));
+    }, function () {
+      throw new Error('비밀번호가 맞지 않아요. 다시 확인해 주세요.');
+    });
+  }
+
+  /* ---------- 민감정보 마스킹 ---------- */
+  var RE_EMAIL = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+  var RE_RRN = /(^|[^0-9])(\d{6})-(\d{7})(?![0-9])/g;
+  var RE_BIZ = /(^|[^0-9])(\d{3})-(\d{2})-(\d{5})(?![0-9])/g;
+  var RE_PHONE = /(^|[^0-9])(0\d{1,2})[-. ]?(\d{3,4})[-. ]?(\d{4})(?![0-9])/g;
+  var PERSON_TITLES = ['원장', '부원장', '대표', '실장', '팀장', '과장', '부장', '차장', '계장', '주임', '사장', '이사', '선생', '원무', '진료', '담당', '님'];
+
+  function maskOrgName(name) {
+    var s = String(name || '').trim();
+    if (!s) return s;
+    if (s.length <= 2) return s.slice(0, 1) + '*';
+    if (s.length <= 4) return s.slice(0, 1) + '*'.repeat(s.length - 2) + s.slice(-1);
+    return s.slice(0, 1) + '*'.repeat(s.length - 3) + s.slice(-2);
+  }
+  function maskPersonName(name) {
+    var s = String(name || '').trim();
+    if (!s) return s;
+    if (s.length <= 2) return s.slice(0, 1) + '*';
+    return s.slice(0, 1) + '*'.repeat(s.length - 2) + s.slice(-1);
+  }
+  /* 기기 안의 병원명·담당자 이름 — 본문 속에 같은 이름이 나와도 함께 가립니다. */
+  function privacyNames() {
+    var out = [];
+    ((db && db.hospitals) || []).forEach(function (hp) {
+      if (hp && hp.name) out.push({ v: String(hp.name), org: true });
+      String((hp && hp.contact) || '').split(/[\s·,、/|()[\]]+/).forEach(function (tok) {
+        var t = String(tok || '').replace(/[^가-힣A-Za-z]/g, '');
+        if (t.length >= 2 && t.length <= 4 && PERSON_TITLES.indexOf(t) < 0) out.push({ v: t, org: false });
+      });
+    });
+    return out.sort(function (a, b) { return b.v.length - a.v.length; });
+  }
+  function maskText(input) {
+    var s = String(input == null ? '' : input);
+    if (!s || !maskOn()) return s;
+    s = s.replace(RE_EMAIL, function (m, local, host) {
+      var keep = local.length <= 3 ? 1 : 2;
+      return local.slice(0, keep) + '*'.repeat(Math.max(1, local.length - keep)) + '@' + host;
+    });
+    s = s.replace(RE_RRN, function (m, pre, front, back) { return pre + front + '-' + '*'.repeat(back.length - 1) + back.slice(-1); });
+    s = s.replace(RE_BIZ, function (m, pre, a, b, c) { return pre + a + '-' + '*'.repeat(b.length) + '-' + '*'.repeat(c.length - 1) + c.slice(-1); });
+    s = s.replace(RE_PHONE, function (m, pre, a, b, c) { return pre + a + '-' + '*'.repeat(b.length) + '-' + c; });
+    var names = privacyNames();
+    for (var i = 0; i < names.length; i++) {
+      var n = names[i];
+      if (!n.v || n.v.length < 2 || s.indexOf(n.v) < 0) continue;
+      s = s.split(n.v).join(n.org ? maskOrgName(n.v) : maskPersonName(n.v));
+    }
+    return s;
+  }
+  function dispOrg(name) { return maskOn() ? maskOrgName(name) : String(name == null ? '' : name); }
+  function dispText(text) { return maskText(text); }
+  function dispMasked(key) {
+    if (!key) return '';
+    return String(key).slice(0, 4) + '*'.repeat(Math.max(6, String(key).length - 8)) + String(key).slice(-4);
+  }
 
   /* 첫 실행: 내가 추가한 자료만 공부하도록 빈 상태로 시작합니다. */
   function seed() {
@@ -479,6 +776,20 @@
   /* ============================================================
      렌더링 — 공통
      ============================================================ */
+  /* 앱바 공통 버튼 — 눈 아이콘(민감정보 가리기) · 자물쇠(PIN 있을 때) · 오프라인 보안 배지 */
+  function globalActionsHtml() {
+    var out = '';
+    if (offlineMode()) {
+      out += '<span class="badge-offline" aria-label="외부 전송 차단 모드">' + icon('shield', 11) + '오프라인 보안</span>';
+    }
+    out += '<button class="iconbtn plain xs' + (maskOn() ? ' on' : '') + '" data-act="toggle-privacy" aria-label="민감정보 가리기" aria-pressed="' + (maskOn() ? 'true' : 'false') + '">' +
+      icon(maskOn() ? 'eyeOff' : 'eye', 18) + '</button>';
+    if (hasPin()) {
+      out += '<button class="iconbtn plain xs" data-act="lock-now" aria-label="지금 잠그기">' + icon('lock', 17) + '</button>';
+    }
+    return out;
+  }
+
   function appbar(opts) {
     var left = '';
     if (opts.back) left = '<button class="iconbtn plain" data-act="' + (opts.backAct || 'nav-back') + '" aria-label="뒤로">' + icon('back', 22) + '</button>';
@@ -488,12 +799,12 @@
         (opts.eyebrow ? '<p class="eyebrow">' + esc(opts.eyebrow) + '</p>' : '') +
         '<h1>' + esc(opts.title) + '</h1>' +
         (opts.sub ? '<p class="sub">' + esc(opts.sub) + '</p>' : '') +
-      '</div>' + actions + '</header>';
+      '</div>' + globalActionsHtml() + actions + '</header>';
   }
 
   function sourceHTML(quote, label) {
     if (!quote) return '';
-    return '<div class="src"><span class="lbl">' + esc(label || '내 메모 근거') + '</span><span class="q">“' + esc(quote) + '”</span></div>';
+    return '<div class="src"><span class="lbl">' + esc(label || '내 메모 근거') + '</span><span class="q">“' + esc(dispText(quote)) + '”</span></div>';
   }
 
   function deckRow(deck, index) {
@@ -645,12 +956,12 @@
 
   function noteHTML(note, deckId, masked, editable) {
     var html = '<article class="note' + (masked ? ' mask' : '') + '" data-note="' + esc(note.id) + '">' +
-      '<h4><span class="no">' + icon('note', 11) + '</span>' + esc(note.title) +
+      '<h4><span class="no">' + icon('note', 11) + '</span>' + esc(dispText(note.title)) +
         (editable ? '<button class="ed-link" data-act="edit" data-kind="note" data-deck="' + esc(deckId) + '" data-id="' + esc(note.id) + '" aria-label="노트 수정">수정</button>' : '') +
       '</h4><ul>';
     (note.lines || []).forEach(function (line, li) {
       var idx = 0;
-      var body = esc(line).replace(/\{\{([^{}]+)\}\}/g, function (m, kw) {
+      var body = esc(dispText(line)).replace(/\{\{([^{}]+)\}\}/g, function (m, kw) {
         var bk = note.id + ':' + li + ':' + idx;
         idx += 1;
         return '<span class="blank' + (ui.revealed[bk] ? ' shown' : '') + '" data-act="reveal-blank" data-b="' + esc(bk) + '">' + kw + '</span>';
@@ -669,9 +980,9 @@
       '<div class="mh"><b>' + esc(m.title || '메모') + '</b>' +
         (deckId ? '<button class="ed-link" data-act="edit" data-kind="memo" data-deck="' + esc(deckId) + '" data-id="' + esc(m.id) + '" aria-label="메모 수정">수정</button>' : '') +
         '<span>' + esc(dateLabel(String(m.addedAt || '').slice(0, 10))) + '</span></div>' +
-      (m.summary ? '<p class="ms">' + esc(m.summary) + '</p>' : '') +
-      (m.understood ? '<p class="ms mu"><span class="lbl">내가 확인한 AI 해석</span>' + esc(m.understood) + '</p>' : '') +
-      '<pre class="mt">' + esc(m.text || '') + '</pre></article>';
+      (m.summary ? '<p class="ms">' + esc(dispText(m.summary)) + '</p>' : '') +
+      (m.understood ? '<p class="ms mu"><span class="lbl">내가 확인한 AI 해석</span>' + esc(dispText(m.understood)) + '</p>' : '') +
+      '<pre class="mt">' + esc(dispText(m.text || '')) + '</pre></article>';
   }
 
   /* ---------- 축적 자료 열람·수정·삭제 ---------- */
@@ -882,7 +1193,7 @@
       if (!deck.cards.length) h += '<p class="muted">카드가 없어요.</p>';
       deck.cards.forEach(function (c) {
         h += '<div class="card-row"><button class="ed-link" data-act="edit" data-kind="card" data-deck="' + deck.id + '" data-id="' + esc(c.id) + '" aria-label="카드 수정">수정</button>' +
-          '<p class="q">' + esc(c.front) + '</p><p class="a"><b>A.</b> ' + esc(c.back) + '</p>' + sourceHTML(c.sourceQuote) + '</div>';
+          '<p class="q">' + esc(dispText(c.front)) + '</p><p class="a"><b>A.</b> ' + esc(dispText(c.back)) + '</p>' + sourceHTML(c.sourceQuote) + '</div>';
       });
       if (deck.cards.length) h += '<button class="btn primary" style="margin-top:12px" data-act="start-deck-cards" data-deck="' + deck.id + '">' + icon('cards', 16) + '플래시카드로 학습</button>';
     } else if (ui.seg === 'memos') {
@@ -895,7 +1206,7 @@
       deck.quizzes.forEach(function (q) {
         var qc = quizKind(q);
         var ql = qc === 'ox' ? 'O/X' : qc === 'blank' ? '빈칸' : qc === 'scenario' ? '시나리오' : '4지선다';
-        h += '<div class="quiz-item"><div class="quiz-row"><span class="qtype ' + qc + '">' + ql + '</span><p class="q">' + esc(q.q) + '</p>' +
+        h += '<div class="quiz-item"><div class="quiz-row"><span class="qtype ' + qc + '">' + ql + '</span><p class="q">' + esc(dispText(q.q)) + '</p>' +
           '<button class="ed-link" data-act="edit" data-kind="quiz" data-deck="' + deck.id + '" data-id="' + esc(q.id) + '" aria-label="퀴즈 수정">수정</button></div>' + sourceHTML(q.sourceQuote) + '</div>';
       });
       if (deck.quizzes.length) h += '<button class="btn primary" style="margin-top:12px" data-act="start-deck-quiz" data-deck="' + deck.id + '">' + icon('quiz', 16) + '퀴즈 풀기</button>';
@@ -921,6 +1232,9 @@
 
     if (a.mode === 'direct') return h + renderDirectForm();
 
+    if (offlineMode()) {
+      h += '<div class="note-box" style="border-color:var(--indigo-line);background:var(--indigo-soft);color:var(--indigo-dark)"><span class="ic">' + icon('shield', 16) + '</span><div><b>외부 전송 차단 모드</b>가 켜져 있어 AI 정리·출제 호출은 나가지 않습니다. <b>직접 만들기</b>로 카드를 직접 넣거나, 이미 저장된 노트·카드로 학습해 주세요.</div></div>';
+    }
     if (!apiKey) {
       h += '<div class="note-box"><span class="ic">' + icon('key', 16) + '</span><div>Gemini API 키가 아직 없어요. <b>설정</b>에서 키를 넣으면 메모를 내 카테고리에 정리해 쌓고, 새 각도로 문제를 만들 수 있습니다. 키 없이도 <b>직접 만들기</b>로 카드를 넣을 수 있어요.</div></div>' +
         '<button class="btn ghost sm" style="margin-top:10px" data-act="nav" data-view="settings">' + icon('key', 15) + '설정에서 API 키 등록</button>';
@@ -1223,7 +1537,7 @@
         var r = resolve(w.it);
         if (!r) return;
         var label = w.it.kind === 'card' ? r.card.front : w.it.kind === 'note' ? r.note.title : r.quiz.q;
-        h += '<div class="weak"><span class="wq">' + esc(label) + '</span><span class="wp">' + w.ng + '회 오답</span></div>';
+        h += '<div class="weak"><span class="wq">' + esc(dispText(label)) + '</span><span class="wp">' + w.ng + '회 오답</span></div>';
       });
     }
     return h;
@@ -1234,7 +1548,7 @@
      ============================================================ */
   function renderSettings() {
     var h = appbar({ eyebrow: '앱 설정', title: '설정', back: true, backAct: 'nav-home' });
-    var masked = apiKey ? '••••••••' + apiKey.slice(-4) : '';
+    var masked = apiKey ? dispMasked(apiKey) : '';
     h += '<div class="sec-head" style="margin-top:4px"><h3>AI 연결 (Gemini)</h3></div>';
     h += '<div class="set-group">' +
       '<div class="set-row"><div class="tx"><b>모델</b><span>메모를 정리하고 문제를 만들 때 쓰는 모델</span></div></div>' +
@@ -1261,9 +1575,28 @@
       '<div class="set-row"><div class="tx"><b>내 메모 근거 표시</b><span>모든 카드·퀴즈에 근거가 된 내 메모 원문을 함께 저장합니다.</span></div><span class="val">' + icon('note', 18) + '</span></div>' +
     '</div>';
 
+    h += '<div class="sec-head"><h3>보안</h3></div><div class="set-group">' +
+      '<div class="set-row"><div class="tx"><b>앱 PIN 잠금</b><span>' +
+        (hasPin()
+          ? 'PIN ' + Number(pinRecord.len) + '자리로 잠궈 두었습니다. 앱을 새로 열거나 새로고침하면 PIN을 먼저 묻고, 맞히기 전에는 자료가 화면에 나오지 않습니다.'
+          : 'PIN을 설정하면 앱을 열 때 잠금 화면이 먼저 뜨고, 맞힌 뒤에만 자료가 보입니다. PIN은 SHA-256 해시로만 저장되고 평문으로 남지 않습니다.') +
+        '</span></div><span class="val">' + (hasPin() ? '설정됨' : '꺼짐') + '</span></div>' +
+      '<div class="pad" style="padding-top:0"><div class="btn-row" style="margin-top:0">' +
+        (hasPin()
+          ? '<button class="btn ghost sm" style="flex:1" data-act="pin-change">PIN 변경</button>' +
+            '<button class="btn ghost sm" style="flex:1" data-act="pin-remove">PIN 해제</button>' +
+            '<button class="btn primary sm" style="flex:1" data-act="lock-now">' + icon('lock', 14) + '지금 잠그기</button>'
+          : '<button class="btn primary sm" style="flex:1" data-act="pin-setup">' + icon('lock', 15) + 'PIN 설정</button>') +
+      '</div></div>' +
+      '<div class="set-row"><div class="tx"><b>외부 전송 차단 (완전 오프라인)</b><span>Gemini API 호출을 코드에서 막습니다. 메모는 이 기기 localStorage에만 남고, <b>AI로 정리</b>·<b>새 각도로 출제</b> 버튼은 동작하지 않습니다. <b>직접 만들기</b>·<b>바로 저장</b>·저장된 자료 학습은 그대로 됩니다.</span></div>' +
+        '<button class="switch" role="switch" aria-checked="' + (offlineMode() ? 'true' : 'false') + '" data-act="toggle-offline" aria-label="외부 전송 차단 모드"></button></div>' +
+      '<div class="set-row"><div class="tx"><b>민감정보 가리기</b><span>병원명·담당자·전화번호·이메일·사업자번호의 중간을 *로 가려 보여 줍니다. 저장된 원본과 입력칸은 그대로입니다. 앱바의 눈 아이콘으로 바로 켜고 끌 수 있어요.</span></div>' +
+        '<button class="switch" role="switch" aria-checked="' + (maskOn() ? 'true' : 'false') + '" data-act="toggle-privacy" aria-label="민감정보 가리기"></button></div>' +
+    '</div>';
+
     h += '<div class="sec-head"><h3>학습 데이터</h3></div><div class="set-group">' +
-      '<button class="set-row" data-act="export-data" style="cursor:pointer"><div class="tx"><b>JSON으로 내보내기</b><span>카테고리·메모·학습 진도·통계를 파일로 백업</span></div><span class="val">' + icon('download', 18) + '</span></button>' +
-      '<button class="set-row" data-act="import-data" style="cursor:pointer"><div class="tx"><b>JSON 가져오기</b><span>백업 파일로 복원 (현재 데이터 대체)</span></div><span class="val">' + icon('upload', 18) + '</span></button>' +
+      '<button class="set-row" data-act="export-open" style="cursor:pointer"><div class="tx"><b>백업 내보내기</b><span>암호화 백업(권장) 또는 평문 JSON으로 저장</span></div><span class="val">' + icon('download', 18) + '</span></button>' +
+      '<button class="set-row" data-act="import-data" style="cursor:pointer"><div class="tx"><b>백업 가져오기</b><span>백업 파일로 복원 (암호화 백업은 비밀번호 입력, 현재 데이터 대체)</span></div><span class="val">' + icon('upload', 18) + '</span></button>' +
       '<button class="set-row" data-act="reset-data" style="cursor:pointer"><div class="tx"><b style="color:var(--red)">전체 초기화</b><span>모든 카테고리·메모·기록을 지우고 빈 상태로</span></div><span class="val">' + icon('trash', 18) + '</span></button>' +
     '</div>';
 
@@ -1273,8 +1606,69 @@
       '<div class="set-row"><div class="tx"><b>버전</b><span>병원경영스터디 PWA · 오프라인 지원</span></div><span class="val">' + APP_VERSION + '</span></div>' +
       '<div class="set-row"><div class="tx"><b>데이터 위치</b><span>모든 메모와 학습 기록은 이 기기 브라우저에만 저장</span></div><span class="val">' + icon('lock', 18) + '</span></div>' +
     '</div>';
-    h += '<p class="muted" style="margin-top:14px;text-align:center">AI가 만든 문제도 내 메모 원문과 대조해 확인하세요.<br>의료법·수가 관련 내용은 최신 기준을 별도로 확인하는 것이 좋습니다.</p>';
+    h += '<p class="muted" style="margin-top:14px;text-align:center">PIN·보안 설정은 전체 초기화와 별도로 유지됩니다.<br>AI가 만든 문제도 내 메모 원문과 대조해 확인하세요.<br>의료법·수가 관련 내용은 최신 기준을 별도로 확인하는 것이 좋습니다.</p>';
     return h;
+  }
+
+  /* ---------- PIN 설정·변경·해제 ---------- */
+  function openPinForm(mode) {
+    var title = mode === 'change' ? 'PIN 변경' : mode === 'remove' ? 'PIN 해제' : 'PIN 설정';
+    var h = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="' + title + '">' +
+      '<h3>' + title + '</h3>' +
+      '<p>' + (mode === 'remove'
+        ? '지금 쓰는 PIN을 입력하면 잠금이 해제됩니다.'
+        : '숫자 4~6자리로 정해 주세요. PIN은 SHA-256 해시로만 저장되고 평문으로 남지 않습니다.') + '</p>';
+    if (mode !== 'setup') {
+      h += '<div class="field" style="margin-top:12px"><label for="pinCur">지금 PIN</label>' +
+        '<input class="input" id="pinCur" type="password" inputmode="numeric" autocomplete="off" maxlength="6" placeholder="4~6자리"></div>';
+    }
+    if (mode !== 'remove') {
+      h += '<div class="field"' + (mode === 'setup' ? ' style="margin-top:12px"' : '') + '><label for="pinNew">새 PIN (4~6자리)</label>' +
+          '<input class="input" id="pinNew" type="password" inputmode="numeric" autocomplete="new-password" maxlength="6" placeholder="숫자만"></div>' +
+        '<div class="field"><label for="pinNew2">새 PIN 확인</label>' +
+          '<input class="input" id="pinNew2" type="password" inputmode="numeric" autocomplete="new-password" maxlength="6" placeholder="한 번 더 입력"></div>';
+    }
+    h += '<p class="formerr" id="pinErr"></p>' +
+      '<div class="btn-row"><button class="btn ghost" data-act="pin-cancel">취소</button>' +
+        '<button class="btn primary" data-act="pin-save" data-mode="' + mode + '">' + (mode === 'remove' ? '잠금 해제' : '저장') + '</button></div>' +
+      '</div></div>';
+    modalEl.innerHTML = h;
+  }
+
+  function pinFieldVal(id) { var el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; }
+
+  function savePinForm(mode) {
+    var cur = pinFieldVal('pinCur');
+    var n1 = pinFieldVal('pinNew');
+    var n2 = pinFieldVal('pinNew2');
+    if (mode !== 'setup') {
+      if (!/^\d{4,6}$/.test(cur)) { setErrText('pinErr', '지금 PIN을 4~6자리 숫자로 입력해 주세요.'); return; }
+      verifyPin(cur).then(function (ok) {
+        if (!ok) { setErrText('pinErr', '지금 PIN이 맞지 않아요.'); return; }
+        afterCurrentPinOk(mode, n1, n2);
+      }).catch(function (e) { setErrText('pinErr', e && e.message ? e.message : 'PIN을 확인하지 못했어요.'); });
+      return;
+    }
+    afterCurrentPinOk(mode, n1, n2);
+  }
+
+  function afterCurrentPinOk(mode, n1, n2) {
+    if (mode === 'remove') {
+      removePin();
+      modalEl.innerHTML = '';
+      render();
+      toast('PIN 잠금을 해제했어요.');
+      return;
+    }
+    if (!/^\d{4,6}$/.test(n1)) { setErrText('pinErr', '새 PIN을 숫자 4~6자리로 입력해 주세요.'); return; }
+    if (n1 !== n2) { setErrText('pinErr', '새 PIN 확인이 일치하지 않아요.'); return; }
+    savePin(n1).then(function (rec) {
+      modalEl.innerHTML = '';
+      render();
+      toast(Number(rec.len) + '자리 PIN을 저장했어요. 다음에 앱을 열면 PIN을 묻습니다.');
+    }).catch(function (e) {
+      setErrText('pinErr', e && e.message ? e.message : 'PIN을 저장하지 못했어요.');
+    });
   }
 
   /* ============================================================
@@ -1396,12 +1790,12 @@
     var h = '<div class="flip-stage"><div class="flip' + (s.flipped ? ' flipped' : '') + '" data-act="flip" role="button" tabindex="0" aria-label="카드 뒤집기">' +
       '<div class="face front">' +
         '<div class="tagline"><span>' + esc(cur.deck.title) + '</span><span class="pill">카드</span></div>' +
-        '<p class="q-text">' + esc(c.front) + '</p>' +
+        '<p class="q-text">' + esc(dispText(c.front)) + '</p>' +
         '<div class="hint">' + icon('refresh', 13) + '탭해서 정답 보기</div>' +
       '</div>' +
       '<div class="face back">' +
         '<div class="tagline"><span>정답</span><span class="pill">' + (srs.reps ? '복습 ' + srs.reps + '회' : '첫 학습') + '</span></div>' +
-        '<div class="back-mid"><p class="q-mini">' + esc(c.front) + '</p><p class="a-text">' + esc(c.back) + '</p>' + sourceHTML(c.sourceQuote) + '</div>' +
+        '<div class="back-mid"><p class="q-mini">' + esc(dispText(c.front)) + '</p><p class="a-text">' + esc(dispText(c.back)) + '</p>' + sourceHTML(c.sourceQuote) + '</div>' +
         '<div class="hint">기억 정도를 선택하세요</div>' +
       '</div>' +
     '</div></div>';
@@ -1436,7 +1830,7 @@
     var sub = isOx ? '맞으면 O, 틀리면 X를 고르세요.' :
       qc === 'blank' ? '빈칸에 들어갈 말로 가장 알맞은 것을 고르세요.' :
       qc === 'scenario' ? '실무 상황에서 가장 알맞은 대응을 고르세요.' : '가장 알맞은 보기를 하나 고르세요.';
-    var h = '<p class="quiz-q">' + esc(q.q) + '</p>' +
+    var h = '<p class="quiz-q">' + esc(dispText(q.q)) + '</p>' +
       '<p class="quiz-sub">' + sub + '</p>' +
       '<div class="opts">';
     (q.options || []).forEach(function (o, i) {
@@ -1448,13 +1842,13 @@
       }
       var mk = isOx ? o : String.fromCharCode(65 + i);
       h += '<button class="' + cls + '" data-act="answer" data-i="' + i + '"' + (answered ? ' disabled' : '') + '>' +
-        '<span class="mk">' + esc(mk) + '</span>' + (isOx ? '' : '<span>' + esc(o) + '</span>') + '</button>';
+        '<span class="mk">' + esc(mk) + '</span>' + (isOx ? '' : '<span>' + esc(dispText(o)) + '</span>') + '</button>';
     });
     h += '</div>';
     if (answered) {
       var ok = s.chosen === q.answer;
-      h += '<div class="explain"><div class="hd ' + (ok ? 'ok' : 'no') + '">' + icon(ok ? 'check' : 'x', 14) + (ok ? '정답이에요' : '오답 · 정답은 ' + (isOx ? q.options[q.answer] : (q.answer + 1) + '번 ' + q.options[q.answer])) + '</div>' +
-        '<p>' + esc(q.explain || '해설이 없어요.') + '</p>' + sourceHTML(q.sourceQuote) + '</div>';
+      h += '<div class="explain"><div class="hd ' + (ok ? 'ok' : 'no') + '">' + icon(ok ? 'check' : 'x', 14) + (ok ? '정답이에요' : '오답 · 정답은 ' + (isOx ? q.options[q.answer] : (q.answer + 1) + '번 ' + dispText(q.options[q.answer]))) + '</div>' +
+        '<p>' + esc(dispText(q.explain) || '해설이 없어요.') + '</p>' + sourceHTML(q.sourceQuote) + '</div>';
       h += '<div class="sticky-cta"><button class="btn primary" data-act="next-item">' + (s.idx + 1 >= s.queue.length ? '결과 보기' : '다음 문항') + icon('chevron', 17) + '</button></div>';
     }
     return h;
@@ -1831,6 +2225,7 @@
   }
 
   async function callGemini(prompt, schema, temperature) {
+    if (offlineMode()) throw new Error('외부 전송 차단 모드가 켜져 있어 AI 호출을 보내지 않았어요.');
     if (!apiKey) throw new Error('Gemini API 키가 없어요. 설정에서 먼저 등록해 주세요.');
     var bodyReq = {
       contents: [{ role: 'user', parts: [{ text: prompt }] }],
@@ -1843,7 +2238,7 @@
     var url = GEMINI + '/models/' + encodeURIComponent(settings.model) + ':generateContent?key=' + encodeURIComponent(apiKey);
     var res;
     try {
-      res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
+      res = await netFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(bodyReq) });
     } catch (e) {
       throw new Error('네트워크 오류로 Gemini에 연결하지 못했어요. 연결 상태를 확인해 주세요.');
     }
@@ -1910,12 +2305,13 @@
   }
 
   async function testConnection() {
+    if (offlineBlocked()) return;
     var keyInput = document.getElementById('apiKeyInput');
     if (keyInput && keyInput.value.trim()) apiKey = keyInput.value.trim();
     if (!apiKey) { toast('먼저 API 키를 입력해 주세요.', true); return; }
     toast('연결 확인 중…');
     try {
-      var res = await fetch(GEMINI + '/models/' + encodeURIComponent(settings.model) + '?key=' + encodeURIComponent(apiKey));
+      var res = await netFetch(GEMINI + '/models/' + encodeURIComponent(settings.model) + '?key=' + encodeURIComponent(apiKey));
       if (!res.ok) {
         var txt = ''; try { txt = await res.text(); } catch (e) {}
         throw new Error(apiError(res.status, txt));
@@ -2019,24 +2415,60 @@
     toast('카드를 저장했어요 · ' + deck.title);
   }
 
-  function exportData() {
-    var payload = {
+  function buildPayload() {
+    return {
       app: 'hospital-management-study', version: SCHEMA_VERSION, appVersion: APP_VERSION, exportedAt: nowIso(),
       settings: { model: settings.model },
       counts: { decks: db.decks.length, hospitals: db.hospitals.length, histories: histTotal(), todos: hospOpenTodos() },
       data: db
     };
-    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  }
+
+  function downloadJson(text, name) {
+    var blob = new Blob([text], { type: 'application/json' });
     var url = URL.createObjectURL(blob);
     var a = document.createElement('a');
     a.href = url;
-    a.download = 'hospital-management-study-' + today() + '.json';
+    a.download = name;
     document.body.appendChild(a);
     a.click();
     a.remove();
     setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
-    toast('백업 파일을 만들었어요.');
   }
+
+  function setErrText(id, msg) { var el = document.getElementById(id); if (el) el.textContent = msg || ''; }
+
+  function exportData() {
+    downloadJson(JSON.stringify(buildPayload(), null, 2), 'hospital-management-study-' + today() + '.json');
+    toast('평문 JSON 백업을 만들었어요.');
+  }
+
+  function openExportDialog() {
+    modalEl.innerHTML = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="백업 내보내기">' +
+      '<h3>백업 내보내기</h3>' +
+      '<p>비밀번호로 암호화한 백업을 권장합니다. 파일을 남이 열거나 잃어버린 기기에서 복사해도 비밀번호 없이는 내용을 볼 수 없습니다.</p>' +
+      '<div class="field" style="margin-top:12px"><label for="expPw">비밀번호 <span style="color:var(--slate-400);font-weight:600">(4자 이상)</span></label>' +
+        '<input class="input" id="expPw" type="password" autocomplete="new-password" placeholder="백업 비밀번호"></div>' +
+      '<div class="field"><label for="expPw2">비밀번호 확인</label>' +
+        '<input class="input" id="expPw2" type="password" autocomplete="new-password" placeholder="한 번 더 입력"></div>' +
+      '<p class="formerr" id="expErr"></p>' +
+      '<div class="confirm-cta" style="margin-top:6px">' +
+        '<button class="btn primary" data-act="export-enc">' + icon('lock', 16) + '암호화해서 내보내기</button>' +
+        '<button class="btn ghost sm" data-act="export-plain">암호화 없이 평문 JSON</button>' +
+        '<button class="btn ghost sm" data-act="export-cancel">취소</button>' +
+      '</div></div></div>';
+  }
+
+  function exportEncrypted(pw) {
+    encryptBackup(buildPayload(), pw).then(function (box) {
+      downloadJson(stringifyBox(box), 'hospital-management-study-' + today() + '.enc.json');
+      modalEl.innerHTML = '';
+      toast('암호화 백업을 만들었어요. 비밀번호를 잊으면 복원할 수 없어요.');
+    }).catch(function (e) {
+      setErrText('expErr', e && e.message ? e.message : '암호화하지 못했어요.');
+    });
+  }
+  function stringifyBox(box) { return JSON.stringify(box, null, 2); }
 
   function importData(file) {
     if (!file) return;
@@ -2044,36 +2476,73 @@
     reader.onload = function () {
       var payload;
       try { payload = JSON.parse(String(reader.result)); } catch (e) { toast('JSON 파일을 읽지 못했어요.', true); return; }
-      var data = payload && payload.data ? payload.data : payload;
-      if (!data || !Array.isArray(data.decks)) { toast('이 앱의 백업 파일이 아니에요.', true); return; }
-      var inHosp = Array.isArray(data.hospitals) ? data.hospitals : [];
-      confirmDialog({
-        title: '백업을 가져올까요?',
-        message: '현재 카테고리 ' + db.decks.length + '개·병원 ' + db.hospitals.length + '곳이 백업 파일의 카테고리 <b>' + data.decks.length + '개</b>·병원 <b>' + inHosp.length + '곳</b>으로 바뀝니다. 지금 학습 기록과 병원 히스토리는 덮어써져요.' +
-          (inHosp.length ? '' : '<br>이 백업에는 병원 데이터가 없어 병원 목록은 비워집니다.'),
-        ok: '가져오기',
-        danger: true,
-        onOk: function () {
-          db = {
-            version: SCHEMA_VERSION,
-            decks: data.decks,
-            hospitals: Array.isArray(data.hospitals) ? data.hospitals : [],
-            srs: data.srs || {},
-            log: Array.isArray(data.log) ? data.log : [],
-            daily: data.daily || {},
-            createdAt: data.createdAt || nowIso()
-          };
-          if (payload.settings && payload.settings.model) { settings.model = payload.settings.model; persistSettings(); }
-          migrate();
-          persist();
-          ui.view = 'library'; ui.deckId = null; ui.session = null; ui.gen = null;
-          ui.hosId = null; ui.histAi = null; ui.hist = blankHist();
-          render();
-          toast('백업을 복원했어요.');
-        }
-      });
+      if (payload && payload.encrypted === true) { openImportPassword(payload, file.name); return; }
+      restoreBackup(payload);
     };
     reader.readAsText(file);
+  }
+
+  function openImportPassword(box, name) {
+    pendingEncrypted = box;
+    modalEl.innerHTML = '<div class="backdrop"><div class="dialog" role="dialog" aria-modal="true" aria-label="암호화 백업 열기">' +
+      '<h3>암호화 백업 열기</h3>' +
+      '<p>비밀번호로 잠긴 백업이에요' + (name ? '<br><span class="muted">' + esc(name) + '</span>' : '') + '. 백업할 때 정한 비밀번호를 입력해 주세요.</p>' +
+      '<div class="field" style="margin-top:12px"><label for="impPw">비밀번호</label>' +
+        '<input class="input" id="impPw" type="password" autocomplete="current-password" placeholder="백업 비밀번호"></div>' +
+      '<p class="formerr" id="impErr"></p>' +
+      '<div class="btn-row"><button class="btn ghost" data-act="imp-cancel">취소</button>' +
+        '<button class="btn primary" data-act="imp-open">열기</button></div>' +
+      '</div></div>';
+  }
+
+  function openEncryptedBackup() {
+    var box = pendingEncrypted;
+    if (!box) return;
+    var el = document.getElementById('impPw');
+    var pw = el ? el.value : '';
+    if (!pw) { setErrText('impErr', '비밀번호를 입력해 주세요.'); return; }
+    setErrText('impErr', '');
+    var btn = modalEl.querySelector('[data-act="imp-open"]');
+    if (btn) { btn.disabled = true; btn.textContent = '여는 중…'; }
+    decryptBackup(box, pw).then(function (payload) {
+      pendingEncrypted = null;
+      modalEl.innerHTML = '';
+      restoreBackup(payload);
+    }).catch(function (e) {
+      if (btn) { btn.disabled = false; btn.textContent = '열기'; }
+      setErrText('impErr', e && e.message ? e.message : '복호화하지 못했어요.');
+    });
+  }
+
+  function restoreBackup(payload) {
+    var data = payload && payload.data ? payload.data : payload;
+    if (!data || !Array.isArray(data.decks)) { toast('이 앱의 백업 파일이 아니에요.', true); return; }
+    var inHosp = Array.isArray(data.hospitals) ? data.hospitals : [];
+    confirmDialog({
+      title: '백업을 가져올까요?',
+      message: '현재 카테고리 ' + db.decks.length + '개·병원 ' + db.hospitals.length + '곳이 백업 파일의 카테고리 <b>' + data.decks.length + '개</b>·병원 <b>' + inHosp.length + '곳</b>으로 바뀝니다. 지금 학습 기록과 병원 히스토리는 덮어써져요.' +
+        (inHosp.length ? '' : '<br>이 백업에는 병원 데이터가 없어 병원 목록은 비워집니다.'),
+      ok: '가져오기',
+      danger: true,
+      onOk: function () {
+        db = {
+          version: SCHEMA_VERSION,
+          decks: data.decks,
+          hospitals: Array.isArray(data.hospitals) ? data.hospitals : [],
+          srs: data.srs || {},
+          log: Array.isArray(data.log) ? data.log : [],
+          daily: data.daily || {},
+          createdAt: data.createdAt || nowIso()
+        };
+        if (payload.settings && payload.settings.model) { settings.model = payload.settings.model; persistSettings(); }
+        migrate();
+        persist();
+        ui.view = 'library'; ui.deckId = null; ui.session = null; ui.gen = null;
+        ui.hosId = null; ui.histAi = null; ui.hist = blankHist();
+        render();
+        toast('백업을 복원했어요.');
+      }
+    });
   }
 
   /* ============================================================
@@ -2282,7 +2751,48 @@
         });
         break;
       case 'test-key': testConnection(); break;
-      case 'export-data': exportData(); break;
+      case 'export-open': openExportDialog(); break;
+      case 'export-enc': {
+        var exp1 = document.getElementById('expPw'), exp2 = document.getElementById('expPw2');
+        var pw1 = exp1 ? exp1.value : '', pw2 = exp2 ? exp2.value : '';
+        if (pw1.length < 4) { setErrText('expErr', '비밀번호를 4자 이상 입력해 주세요.'); break; }
+        if (pw1 !== pw2) { setErrText('expErr', '비밀번호 확인이 일치하지 않아요.'); break; }
+        setErrText('expErr', '');
+        exportEncrypted(pw1);
+        break;
+      }
+      case 'export-plain': exportData(); modalEl.innerHTML = ''; break;
+      case 'export-cancel': modalEl.innerHTML = ''; break;
+      case 'imp-cancel': pendingEncrypted = null; modalEl.innerHTML = ''; break;
+      case 'imp-open': openEncryptedBackup(); break;
+
+      /* 보안 (v1.5.0) */
+      case 'toggle-privacy': {
+        settings.privacyMask = !settings.privacyMask;
+        persistSettings();
+        renderKeepScroll();
+        toast(settings.privacyMask ? '민감정보 가리기를 켰어요. 병원명·연락처의 중간을 *로 보여 줍니다.' : '민감정보 가리기를 껐어요.');
+        break;
+      }
+      case 'toggle-offline': {
+        settings.offlineOnly = !settings.offlineOnly;
+        persistSettings();
+        renderKeepScroll();
+        toast(settings.offlineOnly ? '외부 전송 차단 모드를 켰어요. Gemini 호출이 코드에서 막힙니다.' : '외부 전송 차단 모드를 껐어요.');
+        break;
+      }
+      case 'lock-now':
+        if (hasPin()) showLock();
+        else toast('먼저 PIN을 설정해 주세요.', true);
+        break;
+      case 'pin-key': pinKey(el.getAttribute('data-k')); break;
+      case 'pin-back': pinBack(); break;
+      case 'pin-ok': tryUnlock(); break;
+      case 'pin-setup': openPinForm('setup'); break;
+      case 'pin-change': openPinForm('change'); break;
+      case 'pin-remove': openPinForm('remove'); break;
+      case 'pin-cancel': modalEl.innerHTML = ''; break;
+      case 'pin-save': savePinForm(el.getAttribute('data-mode')); break;
       case 'import-data': {
         var inp = document.createElement('input');
         inp.type = 'file'; inp.accept = '.json,application/json';
@@ -2468,6 +2978,12 @@
   });
 
   document.addEventListener('keydown', function (ev) {
+    if (locked) {
+      if (/^[0-9]$/.test(ev.key)) { ev.preventDefault(); pinKey(ev.key); return; }
+      if (ev.key === 'Backspace') { ev.preventDefault(); pinBack(); return; }
+      if (ev.key === 'Enter') { ev.preventDefault(); tryUnlock(); return; }
+      return;
+    }
     if (ev.key === 'Escape' && modalEl.innerHTML) {
       modalEl.innerHTML = '';
     }
@@ -2488,6 +3004,7 @@
 
   /* 자료 해석 실행 (1단계) */
   function runInterpret() {
+    if (offlineBlocked()) return;
     var a = ui.add;
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
     if (a.text.trim().length < 30) { toast('자료를 30자 이상 입력해 주세요.', true); return; }
@@ -2520,6 +3037,7 @@
 
   /* 2단계: 확인·수정한 내용으로 노트·카드·퀴즈 생성 */
   function runGenerate() {
+    if (offlineBlocked()) return;
     var a = ui.add, d = a.interp;
     if (!d) { return; }
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
@@ -2580,6 +3098,7 @@
 
   /* 새 각도로 출제 실행 */
   function startVariantGen(scope) {
+    if (offlineBlocked()) return;
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
     if (!hasKnowledge()) { toast('먼저 내 업무 메모를 추가해 주세요.', true); return; }
     ui.session = null;
@@ -2731,10 +3250,10 @@
       (hospOpenTodos() ? '<span class="muted">미완료 할 일 ' + hospOpenTodos() + '개</span>' : '<span class="muted">할 일 없음</span>') + '</div>';
     list.forEach(function (hp) {
       var st = hospStats(hp);
-      var summary = hp.contact ? '담당 ' + hp.contact : '';
-      if (hp.memo) summary += (summary ? ' · ' : '') + hp.memo;
+      var summary = hp.contact ? '담당 ' + dispText(hp.contact) : '';
+      if (hp.memo) summary += (summary ? ' · ' : '') + dispText(hp.memo);
       h += '<button class="hcard" data-act="open-hosp" data-hosp="' + hp.id + '" data-search="' + esc(hospSearchText(hp)) + '">' +
-        '<span class="hc-top"><span class="hc-nm">' + esc(hp.name) + '</span>' +
+        '<span class="hc-top"><span class="hc-nm">' + esc(dispOrg(hp.name)) + '</span>' +
           (st.open ? '<span class="hc-badge">할 일 ' + st.open + '</span>' : '') + '</span>' +
         (hp.dept ? '<span class="hc-dept">' + esc(hp.dept) + '</span>' : '') +
         (summary ? '<span class="hc-sub">' + esc(summary) + '</span>' : '') +
@@ -2786,7 +3305,7 @@
     var st = hospStats(hp);
     var h = appbar({
       eyebrow: hp.dept || '병원 히스토리',
-      title: hp.name,
+      title: dispOrg(hp.name),
       back: true,
       backAct: 'hosp-back',
       sub: '기록 ' + st.count + '건 · 미완료 할 일 ' + st.open + '개' + (st.last ? ' · 최근 ' + dateLabel(st.last) : ''),
@@ -2794,15 +3313,15 @@
     });
 
     h += '<div class="detail-hero">' +
-      '<div class="row1"><div class="nm">' + esc(hp.name) + '</div>' +
+      '<div class="row1"><div class="nm">' + esc(dispOrg(hp.name)) + '</div>' +
         (hp.dept ? '<span class="tag ai">' + esc(hp.dept) + '</span>' : '<span class="tag">병원</span>') + '</div>' +
       '<div class="metrics">' +
         '<div><div class="v">' + st.count + '</div><div class="l">기록</div></div>' +
         '<div><div class="v" style="color:' + (st.open ? 'var(--red)' : 'var(--green)') + '">' + st.open + '</div><div class="l">미완료 할 일</div></div>' +
         '<div><div class="v" style="font-size:13px">' + (st.last ? dateLabel(st.last) : '—') + '</div><div class="l">최근 기록</div></div>' +
       '</div>' +
-      (hp.contact ? '<p class="help" style="margin:10px 0 0"><b>담당</b> ' + esc(hp.contact) + '</p>' : '') +
-      (hp.memo ? '<p class="help" style="margin:6px 0 0;white-space:pre-wrap">' + esc(hp.memo) + '</p>' : '') +
+      (hp.contact ? '<p class="help" style="margin:10px 0 0"><b>담당</b> ' + esc(dispText(hp.contact)) + '</p>' : '') +
+      (hp.memo ? '<p class="help" style="margin:6px 0 0;white-space:pre-wrap">' + esc(dispText(hp.memo)) + '</p>' : '') +
       ((hp.tags || []).length ? '<div class="chips">' + hp.tags.map(function (t) { return '<span class="chip" style="cursor:default">#' + esc(t) + '</span>'; }).join('') + '</div>' : '') +
       '<div class="btn-row"><button class="btn ghost sm" style="flex:1" data-act="hosp-edit" data-hosp="' + hp.id + '">' + icon('pencil', 15) + '정보 수정</button>' +
         '<button class="btn danger sm" style="flex:1" data-act="hosp-delete" data-hosp="' + hp.id + '">' + icon('trash', 15) + '병원 삭제</button></div>' +
@@ -2851,7 +3370,7 @@
   function todoLine(x, done) {
     return '<div class="todo-line' + (done ? ' done' : '') + '">' +
       '<button class="chk" role="checkbox" aria-checked="' + (done ? 'true' : 'false') + '" data-act="todo-toggle" data-hosp="' + x.hp.id + '" data-hist="' + x.entry.id + '" data-todo="' + x.todo.id + '" aria-label="' + (done ? '할 일 완료 취소' : '할 일 완료 처리') + '">' + (done ? icon('check', 12, 3.2) : '') + '</button>' +
-      '<span class="tx">' + esc(x.todo.text) + '</span>' +
+      '<span class="tx">' + esc(dispText(x.todo.text)) + '</span>' +
       '<span class="tdate">' + esc(dateLabel(x.entry.date)) + '</span></div>';
   }
 
@@ -2878,7 +3397,8 @@
       '<button class="btn ghost sm" style="flex:1.1" data-act="hist-ai">' + icon('sparkles', 15) + 'AI로 정리 후 저장</button>' +
       '<button class="btn primary sm" style="flex:1" data-act="hist-save">' + icon('check', 15) + '바로 저장</button></div>' +
       '<p class="help" style="margin-top:9px">바로 저장은 지금 적은 그대로 쌓아요. AI 정리는 날짜·구분·핵심 요약·할 일로 정돈한 <b>확인 화면</b>을 먼저 보여 줍니다.' +
-      (apiKey ? '' : ' AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요.') + '</p>' +
+      (apiKey ? '' : ' AI 정리를 쓰려면 설정에서 Gemini API 키를 등록해 주세요.') +
+      (offlineMode() ? ' 지금은 외부 전송 차단 모드라 AI 정리가 막혀 있어요.' : '') + '</p>' +
       '</div>';
     return h;
   }
@@ -2921,7 +3441,7 @@
         '<span class="hi-date">' + esc(en.date) + ' · ' + esc(dateLabel(en.date)) + '</span>' +
         '<button class="ed-link" data-act="hist-edit" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 수정">수정</button>' +
         '<button class="ed-link del" data-act="hist-del" data-hosp="' + hp.id + '" data-id="' + en.id + '" aria-label="기록 삭제">' + icon('trash', 12) + '</button></div>' +
-      '<p class="hi-body">' + esc(en.body) + '</p>';
+      '<p class="hi-body">' + esc(dispText(en.body)) + '</p>';
     if ((en.todos || []).length) {
       h += '<div class="hi-todos">' + en.todos.map(function (t) { return todoLine({ hp: hp, entry: en, todo: t }, !!t.done); }).join('') + '</div>';
     }
@@ -3203,6 +3723,7 @@
   }
 
   function runHistAI() {
+    if (offlineBlocked()) return;
     var hp = hospitalById(ui.hosId);
     if (!hp) return;
     if (!apiKey) { toast('설정에서 Gemini API 키를 먼저 등록해 주세요.', true); return; }
@@ -3281,6 +3802,7 @@
   }
 
   function render() {
+    if (locked) return;   // 잠금 중에는 본문을 그리지 않습니다(PIN 맞히기 전 데이터 노출 방지)
     var html = '';
     switch (ui.view) {
       case 'home': html = renderHome(); break;
@@ -3307,7 +3829,9 @@
      ============================================================ */
   function boot() {
     load();
-    render();
+    installNetGuard();
+    if (hasPin()) showLock();
+    else render();
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', function () {
         navigator.serviceWorker.register('./sw.js', { scope: './' }).then(function (reg) {
@@ -3349,6 +3873,10 @@
         addStage: ui.add.stage, targetSel: ui.add.targetSel,
         hasInterp: !!ui.add.interp, interpText: ui.add.interpText || '',
         interpCat: ui.add.interpCat || '',
+        pinSet: hasPin(), pinLen: pinRecord ? Number(pinRecord.len) : 0, locked: locked,
+        pinStored: (function () { try { return localStorage.getItem(PIN_KEY) || ''; } catch (e) { return ''; } })(),
+        offlineMode: offlineMode(), privacyMask: maskOn(),
+        keyDisplay: apiKey ? dispMasked(apiKey) : '',
         interpQuestion: ui.add.interp ? (ui.add.interp.clarificationQuestion || '') : '',
         session: ui.session ? { idx: ui.session.idx, total: ui.session.queue.length, mode: ui.session.mode, title: ui.session.title } : null
       };

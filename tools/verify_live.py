@@ -5,9 +5,11 @@
     python3 tools/verify_live.py [URL]
 기본 URL: https://ceoworks-24.github.io/hospital-management-study/
 
-검증 범위 (v1.3.0)
+검증 범위 (v1.5.0)
 - 앱 이름/매니페스트/서비스 워커 캐시 버전
 - 첫 실행 빈 상태(샘플 없음) · 카테고리 없는 시작
+- 보안 4종: PIN 잠금(해시 저장·새로고침 잠금·오답 거부·즉시 잠금·변경/해제), 암호화 백업(PBKDF2+AES-GCM·비번 오류 거부·평문 호환),
+  외부 전송 차단 모드(Gemini 요청 0건·직접 만들기/바로 저장/로컬 학습 정상), 민감정보 마스킹(병원명·담당자·전화·이메일·사업자번호·본문)
 - 메모 → 1단계 AI 해석(카테고리 추천·풀어 쓴 이해·확인 질문) → 사용자 수정 → 2단계 노트·카드·퀴즈 생성 → 미리보기 → 누적 저장
 - 엄격한 그라운딩 프롬프트·responseSchema(sourceQuote) 전송 확인
 - 확인 단계에서 카테고리를 직접 바꾸는 흐름(새 카테고리로 강제)
@@ -206,6 +208,40 @@ results = []
 captured = []          # Gemini 로 요청된 프롬프트/스키마
 category_id = {'value': ''}
 
+# v1.5.0 보안 검증용 고정 데이터 (민감정보 패턴 포함)
+SEC_TEST_KEY = 'AIzaSyTESTKEY_for_ui_verification_000000'
+SEC_HOSP = '한빛정형외과의원'
+SEC_BODY = ('11월 27일 방문. 담당 김민수 원장과 통화. 연락처 010-1234-5678, '
+            '메일 kim@hosp.co.kr, 사업자 123-45-67890.')
+SEC_DB = {
+    'version': 2,
+    'decks': [{
+        'id': 'deck-sec', 'title': '보안 점검 카테고리', 'source': 'ai', 'color': 0,
+        'createdAt': '2026-11-20T00:00:00Z', 'updatedAt': '2026-11-20T00:00:00Z',
+        'memos': [{'id': 'm-sec', 'title': '보안 메모', 'summary': '연락처 메모', 'text': SEC_BODY,
+                   'addedAt': '2026-11-20T00:00:00Z'}],
+        'notes': [{'id': 'n-sec', 'title': '연락처 노트',
+                   'lines': ['한빛정형외과의원 담당자 김민수 원장에게 010-1234-5678로 연락한다.'],
+                   'sourceQuote': '한빛정형외과의원 담당자 김민수 원장'}],
+        'cards': [{'id': 'c-sec', 'front': '한빛정형외과의원 담당자 연락처는?',
+                   'back': '김민수 원장 010-1234-5678', 'sourceQuote': '담당 김민수 원장'}],
+        'quizzes': [{'id': 'q-sec', 'type': 'ox', 'q': '한빛정형외과의원 담당자는 김민수 원장이다.',
+                     'options': ['O', 'X'], 'answer': 0, 'explain': '메모에 적혀 있습니다.',
+                     'sourceQuote': '담당 김민수 원장과 통화'}]
+    }],
+    'hospitals': [{
+        'id': 'hosp-sec', 'name': SEC_HOSP, 'dept': '정형외과',
+        'contact': '김민수 원장 · 010-1234-5678',
+        'memo': '사업자번호 123-45-67890, 이메일 kim@hosp.co.kr, 주민번호 900101-1234567',
+        'tags': ['재활'], 'createdAt': '2026-11-20T00:00:00Z', 'updatedAt': '2026-11-20T00:00:00Z',
+        'history': [{'id': 'hist-sec', 'date': '2026-11-27', 'tag': '점검', 'body': SEC_BODY,
+                     'todos': [{'id': 'todo-sec', 'text': '김민수 원장에게 010-1234-5678로 회신',
+                                'done': False, 'doneAt': None}],
+                     'source': 'direct', 'createdAt': '2026-11-20T00:00:00Z', 'updatedAt': '2026-11-20T00:00:00Z'}]
+    }],
+    'srs': {}, 'log': [], 'daily': {}
+}
+
 
 def check(name, cond, extra=''):
     ok = bool(cond)
@@ -271,6 +307,398 @@ def hist_response(prompt):
     return resp
 
 
+def handle_gemini(route):
+    req = route.request
+    headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
+    if req.method == 'OPTIONS':
+        route.fulfill(status=204, headers=headers)
+        return
+    if 'generateContent' in req.url:
+        time.sleep(0.4)  # 생성 대기 화면을 확인할 수 있게 약간 지연
+        prompt, cfg = prompt_of(req.post_data)
+        captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
+        body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
+            hist_response(prompt) if '[오늘 적은 메모]' in prompt else
+            variant_response(prompt) if '[내 지식 노트]' in prompt else
+            interpret_response(prompt) if '[해석 규칙' in prompt else
+            gen_response(prompt),
+            ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
+        route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
+    else:
+        route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
+
+
+def run_security_section(browser):
+    """v1.5.0 보안 4종 — 독립 컨텍스트에서 민감정보 포함 고정 데이터로 검증합니다."""
+    # ---------- 12. 보안 4종 (v1.5.0) — 독립 컨텍스트에서 민감정보 포함 고정 데이터로 검증 ----------
+    sec_console = []
+    sec_errors = []
+    sec_calls = {'n': 0}
+
+    def handle_sec(route):
+        if route.request.method != 'OPTIONS' and 'generateContent' in route.request.url:
+            sec_calls['n'] += 1
+        handle_gemini(route)
+
+    c3 = browser.new_context(
+        viewport={'width': 390, 'height': 844}, device_scale_factor=2,
+        is_mobile=True, has_touch=True, locale='ko-KR', timezone_id='Asia/Seoul',
+        accept_downloads=True,
+    )
+    p3 = c3.new_page()
+    p3.on('console', lambda m: sec_console.append(m.text) if m.type == 'error' else None)
+    p3.on('pageerror', lambda e: sec_errors.append(str(e)))
+    p3.route('**/generativelanguage.googleapis.com/**', handle_sec)
+    p3.goto(BASE_URL, wait_until='networkidle', timeout=60000)
+    p3.evaluate(
+        "(v) => { localStorage.setItem('hms.db.v1', v); localStorage.setItem('hms.gemini.key', '%s'); }" % SEC_TEST_KEY,
+        json.dumps(SEC_DB, ensure_ascii=False))
+    p3.reload(wait_until='networkidle')
+    p3.wait_for_timeout(600)
+    s3 = state(p3)
+    check('보안: 고정 데이터 로드', s3 and s3['decks'] == 1 and s3['hospitals'] == 1 and s3['histories'] == 1, s3)
+
+    # 12a. 민감정보 마스킹
+    p3.click('[data-act="toggle-privacy"]')
+    p3.wait_for_timeout(350)
+    s3 = state(p3)
+    check('마스킹: 앱바 눈 아이콘으로 켜기', s3['privacyMask'] is True, s3['privacyMask'])
+    check('마스킹: 아이콘 눌린 상태 표시', p3.get_attribute('[data-act="toggle-privacy"]', 'aria-pressed') == 'true')
+    p3.click('.tab[data-view="hospitals"]')
+    p3.wait_for_timeout(350)
+    card = p3.inner_text('.hcard')
+    check('마스킹: 병원명 중간 가림', '한*****의원' in card and SEC_HOSP not in card, card.replace('\n', ' | '))
+    check('마스킹: 담당자 이름 가림', '김*수 원장' in card and '김민수' not in card)
+    check('마스킹: 전화번호 가운데 가림', '010-****-5678' in card and '010-1234-5678' not in card)
+    check('마스킹: 이메일 아이디 가림', 'k**@hosp.co.kr' in card and 'kim@hosp.co.kr' not in card)
+    check('마스킹: 사업자번호 가림', '123-**-****0' in card and '123-45-67890' not in card)
+    p3.locator('.hcard').first.click()
+    p3.wait_for_timeout(400)
+    check('마스킹: 상세 제목', p3.inner_text('h1') == '한*****의원', p3.inner_text('h1'))
+    body = p3.inner_text('.hi-body')
+    check('마스킹: 타임라인 본문 패턴', '010-****-5678' in body and 'k**@hosp.co.kr' in body and '123-**-****0' in body, body)
+    check('마스킹: 본문 속 병원명·담당자명', '김*수' in body and '김민수' not in body and SEC_HOSP not in body)
+    check('마스킹: 할 일 텍스트', '김*수 원장에게 010-****-5678로 회신' in p3.inner_text('.todo-line .tx'), p3.inner_text('.todo-line .tx'))
+    check('마스킹: 상세 기본정보', '김*수 원장 · 010-****-5678' in p3.inner_text('.detail-hero'))
+    check('마스킹: 병원 메모의 주민번호 패턴', '900101-******7' in p3.inner_text('.detail-hero') and '900101-1234567' not in p3.inner_text('.detail-hero'),
+          p3.inner_text('.detail-hero').replace('\n', ' | '))
+    p3.wait_for_timeout(2700)  # 토스트가 사라진 화면 저장
+    p3.screenshot(path=os.path.join(OUT_DIR, 'live_masked.png'))
+    p3.click('[data-act="hosp-edit"]')
+    p3.wait_for_timeout(300)
+    check('마스킹: 편집 폼 병원명 원본 유지', p3.eval_on_selector('#hospName', 'el => el.value') == SEC_HOSP)
+    check('마스킹: 편집 폼 담당자 원본 유지', p3.eval_on_selector('#hospContact', 'el => el.value') == '김민수 원장 · 010-1234-5678')
+    p3.click('[data-act="hosp-cancel"]')
+    p3.wait_for_timeout(250)
+    p3.click('[data-act="hosp-back"]')
+    p3.wait_for_timeout(300)
+    p3.click('.tab[data-view="library"]')
+    p3.wait_for_timeout(300)
+    p3.locator('.deck').first.click()
+    p3.wait_for_timeout(350)
+    note_text = p3.inner_text('.note')
+    check('마스킹: 노트 표시', '한*****의원' in note_text and '김*수' in note_text and SEC_HOSP not in note_text, note_text.replace('\n', ' | '))
+    p3.click('[data-act="seg"][data-seg="cards"]')
+    p3.wait_for_timeout(300)
+    card_text = p3.inner_text('.card-row')
+    check('마스킹: 카드 표시', '010-****-5678' in card_text and '010-1234-5678' not in card_text, card_text.replace('\n', ' | '))
+    raw_db = p3.evaluate("localStorage.getItem('hms.db.v1')")
+    check('마스킹: 저장 데이터는 원본 그대로', SEC_HOSP in raw_db and '010-1234-5678' in raw_db)
+    p3.click('[data-act="deck-back"]')
+    p3.wait_for_timeout(250)
+    p3.click('.tab[data-view="home"]')
+    p3.wait_for_timeout(250)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    key_disp = p3.inner_text('.key-state')
+    check('마스킹: Gemini 키 표시 중간 *', '***' in key_disp and SEC_TEST_KEY not in key_disp, key_disp)
+    check('마스킹: 키 표시 앞뒤만 남김', key_disp.strip().endswith('0000'), key_disp)
+    p3.screenshot(path=os.path.join(OUT_DIR, 'live_security_settings.png'))
+    # 끄면 원래대로 보입니다
+    p3.click('[data-act="toggle-privacy"]')
+    p3.wait_for_timeout(350)
+    check('마스킹: 끄기', state(p3)['privacyMask'] is False)
+    p3.click('[data-act="nav-home"]')
+    p3.wait_for_timeout(250)
+    p3.click('.tab[data-view="hospitals"]')
+    p3.wait_for_timeout(300)
+    check('마스킹 끄면 원본 표시', SEC_HOSP in p3.inner_text('.hcard'))
+    p3.click('[data-act="toggle-privacy"]')
+    p3.wait_for_timeout(300)
+
+    # 12b. 외부 전송 차단(완전 오프라인) 모드
+    p3.click('.tab[data-view="home"]')
+    p3.wait_for_timeout(250)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="toggle-offline"]')
+    p3.wait_for_timeout(400)
+    s3 = state(p3)
+    check('오프라인: 설정 켜짐', s3['offlineMode'] is True, s3['offlineMode'])
+    check('오프라인: 상단 배지 표시', p3.locator('.badge-offline').count() >= 1 and '오프라인 보안' in p3.inner_text('.badge-offline'))
+    p3.wait_for_timeout(2700)  # 토스트가 사라진 화면 저장
+    p3.screenshot(path=os.path.join(OUT_DIR, 'live_offline_mode.png'))
+    before = sec_calls['n']
+    p3.click('[data-act="nav-home"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="variant-all"]')
+    p3.wait_for_timeout(700)
+    check('오프라인: 새 각도 출제 차단 안내', '외부 전송 차단' in p3.inner_text('#toast'), p3.inner_text('#toast'))
+    check('오프라인: 새 각도 출제 요청 0건', sec_calls['n'] == before, sec_calls['n'])
+    check('오프라인: 화면 이동 없음', state(p3)['view'] == 'home', state(p3)['view'])
+    p3.click('.tab[data-view="add"]')
+    p3.wait_for_timeout(350)
+    check('오프라인: 자료 추가 화면 안내', '외부 전송 차단 모드' in p3.inner_text('.screen'))
+    p3.fill('#addText', '오프라인 테스트용 메모입니다. 병상 가동률 82%와 삭감률 2.6%를 확인했다.')
+    p3.wait_for_timeout(200)
+    p3.click('[data-act="extract"]')
+    p3.wait_for_timeout(700)
+    check('오프라인: AI 정리 차단', state(p3)['addStage'] == 'form' and '외부 전송 차단' in p3.inner_text('#toast'), state(p3)['addStage'])
+    check('오프라인: AI 정리 요청 0건', sec_calls['n'] == before, sec_calls['n'])
+    check('오프라인: fetch 외부 요청 차단',
+          p3.evaluate("fetch('https://generativelanguage.googleapis.com/v1beta/models').then(r => 'sent').catch(e => 'blocked')") == 'blocked')
+    # 직접 만들기는 그대로 동작
+    p3.click('[data-act="add-mode"][data-mode="direct"]')
+    p3.wait_for_timeout(300)
+    p3.select_option('#directDeck', 'deck-sec')
+    p3.wait_for_timeout(200)
+    p3.fill('#directFront', '오프라인에서 직접 만든 카드')
+    p3.fill('#directBack', '직접 입력은 그대로 저장된다')
+    p3.click('[data-act="save-direct"]')
+    p3.wait_for_timeout(600)
+    cards_n = p3.evaluate("JSON.parse(localStorage.getItem('hms.db.v1')).decks[0].cards.length")
+    check('오프라인: 직접 만들기 저장', cards_n == 2 and '카드를 저장했어요' in p3.inner_text('#toast'), cards_n)
+    # 바로 저장은 그대로 동작
+    p3.click('.tab[data-view="hospitals"]')
+    p3.wait_for_timeout(350)
+    p3.locator('.hcard').first.click()
+    p3.wait_for_timeout(400)
+    p3.fill('#histBody', '오프라인 모드에서 바로 저장한 기록')
+    p3.click('[data-act="hist-save"]')
+    p3.wait_for_timeout(600)
+    check('오프라인: 바로 저장 성공', state(p3)['histories'] == 2, state(p3)['histories'])
+    p3.fill('#histBody', '오프라인 모드에서 AI 정리를 시도합니다.')
+    p3.click('[data-act="hist-ai"]')
+    p3.wait_for_timeout(700)
+    check('오프라인: 병원 AI 정리 차단', '외부 전송 차단' in p3.inner_text('#toast') and state(p3)['histStage'] == 'form')
+    check('오프라인: 병원 AI 요청 0건', sec_calls['n'] == before, sec_calls['n'])
+    # 저장된 자료 학습은 그대로
+    p3.click('[data-act="hosp-back"]')
+    p3.wait_for_timeout(300)
+    p3.click('.tab[data-view="home"]')
+    p3.wait_for_timeout(300)
+    p3.click('.hero-btn')
+    p3.wait_for_timeout(800)
+    s3 = state(p3)
+    check('오프라인: 로컬 학습 시작', s3['view'] == 'study' and s3['session'] is not None, s3['view'])
+    if p3.locator('.flip').count():
+        p3.click('.rate .easy')
+    elif p3.locator('.opt').count():
+        p3.locator('.opt').first.click()
+    p3.wait_for_timeout(600)
+    check('오프라인: 학습 응답 기록', p3.evaluate("JSON.parse(localStorage.getItem('hms.db.v1')).log.length") >= 1)
+    p3.click('[data-act="exit-session"]')
+    p3.wait_for_timeout(400)
+    # 다시 끄기
+    if p3.locator('.tab[data-view="home"]').count() == 0:
+        p3.click('[data-act="nav-home"]')
+        p3.wait_for_timeout(300)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="toggle-offline"]')
+    p3.wait_for_timeout(400)
+    check('오프라인: 끄기', state(p3)['offlineMode'] is False)
+    check('오프라인: 배지 사라짐', p3.locator('.badge-offline').count() == 0)
+
+    # 12c. 암호화 백업 (PBKDF2 + AES-GCM)
+    p3.click('[data-act="export-open"]')
+    p3.wait_for_timeout(300)
+    check('백업: 암호화 옵션 기본 제공', p3.locator('#expPw').count() == 1 and '암호화해서 내보내기' in p3.inner_text('.dialog'))
+    p3.fill('#expPw', '123')
+    p3.fill('#expPw2', '123')
+    p3.click('[data-act="export-enc"]')
+    p3.wait_for_timeout(350)
+    check('백업: 짧은 비밀번호 거부', '4자 이상' in p3.inner_text('#expErr'), p3.inner_text('#expErr'))
+    p3.fill('#expPw', 'hms-test-1234')
+    p3.fill('#expPw2', 'hms-test-9999')
+    p3.click('[data-act="export-enc"]')
+    p3.wait_for_timeout(350)
+    check('백업: 비밀번호 확인 불일치 거부', '일치하지 않아요' in p3.inner_text('#expErr'), p3.inner_text('#expErr'))
+    p3.fill('#expPw2', 'hms-test-1234')
+    with p3.expect_download() as dl3:
+        p3.click('[data-act="export-enc"]')
+    enc_path = os.path.join(OUT_DIR, 'tools', '_enc_backup.json')
+    dl3.value.save_as(enc_path)
+    raw_enc = open(enc_path, encoding='utf-8').read()
+    box = json.loads(raw_enc)
+    check('백업: 암호화 파일 형식 {encrypted,version,salt,iv,data}',
+          box.get('encrypted') is True and box.get('version') == 1 and all(k in box for k in ['salt', 'iv', 'data']), sorted(box.keys()))
+    check('백업: PBKDF2+AES-GCM 사용',
+          str(box.get('kdf', '')).startswith('PBKDF2') and box.get('cipher') == 'AES-GCM' and int(box.get('iterations', 0)) >= 100000,
+          (box.get('kdf'), box.get('cipher'), box.get('iterations')))
+    check('백업: 평문 데이터 노출 없음', SEC_HOSP not in raw_enc and '010-1234-5678' not in raw_enc and '보안 점검 카테고리' not in raw_enc)
+    check('백업: salt/iv 길이', len(box['salt']) >= 20 and len(box['iv']) >= 12, (len(box['salt']), len(box['iv'])))
+    # 데이터 초기화 → 암호화 백업 복원
+    p3.click('[data-act="reset-data"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="dialog-ok"]')
+    p3.wait_for_timeout(600)
+    check('백업: 초기화 후 빈 상태', state(p3)['decks'] == 0, state(p3)['decks'])
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    with p3.expect_file_chooser() as fc3:
+        p3.click('[data-act="import-data"]')
+    fc3.value.set_files(enc_path)
+    p3.wait_for_timeout(600)
+    check('백업: 암호화 파일 감지 → 비밀번호 모달', p3.locator('#impPw').count() == 1 and '암호화 백업' in p3.inner_text('.dialog'))
+    p3.fill('#impPw', 'wrong-password')
+    p3.click('[data-act="imp-open"]')
+    p3.wait_for_timeout(1800)
+    check('백업: 틀린 비밀번호 안내', '비밀번호가 맞지 않아요' in p3.inner_text('#impErr'), p3.inner_text('#impErr'))
+    check('백업: 틀린 비밀번호로는 복원 안 됨', state(p3)['decks'] == 0, state(p3)['decks'])
+    p3.fill('#impPw', 'hms-test-1234')
+    p3.click('[data-act="imp-open"]')
+    p3.wait_for_timeout(1800)
+    check('백업: 맞는 비밀번호 → 복원 확인창', p3.locator('.dialog').count() == 1 and '백업을 가져올까요' in p3.inner_text('.dialog'))
+    p3.click('[data-act="dialog-ok"]')
+    p3.wait_for_timeout(800)
+    s3 = state(p3)
+    check('백업: 암호화 백업 복원', s3['decks'] == 1 and s3['hospitals'] == 1 and s3['histories'] == 2, s3)
+    check('백업: 복원된 데이터 원본 유지', SEC_HOSP in p3.evaluate("localStorage.getItem('hms.db.v1')"))
+    # 평문 백업 호환
+    p3.click('.tab[data-view="home"]')
+    p3.wait_for_timeout(250)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="export-open"]')
+    p3.wait_for_timeout(300)
+    with p3.expect_download() as dl4:
+        p3.click('[data-act="export-plain"]')
+    plain_path = os.path.join(OUT_DIR, 'tools', '_plain_backup.json')
+    dl4.value.save_as(plain_path)
+    plain = json.load(open(plain_path, encoding='utf-8'))
+    check('백업: 평문 JSON 선택 가능', plain.get('version') == 2 and isinstance(plain.get('data', {}).get('decks'), list))
+    with p3.expect_file_chooser() as fc4:
+        p3.click('[data-act="import-data"]')
+    fc4.value.set_files(plain_path)
+    p3.wait_for_timeout(500)
+    check('백업: 평문은 비밀번호 없이 확인창', p3.locator('#impPw').count() == 0 and '백업을 가져올까요' in p3.inner_text('.dialog'))
+    p3.click('[data-act="dialog-ok"]')
+    p3.wait_for_timeout(700)
+    check('백업: 평문 복원 호환', state(p3)['decks'] == 1 and state(p3)['hospitals'] == 1)
+
+    # 12d. 앱 PIN 잠금
+    p3.click('.tab[data-view="home"]')
+    p3.wait_for_timeout(250)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    check('PIN: 설정 전 꺼짐 표시', '꺼짐' in p3.inner_text('.screen') and state(p3)['pinSet'] is False)
+    p3.click('[data-act="pin-setup"]')
+    p3.wait_for_timeout(300)
+    p3.fill('#pinNew', '12')
+    p3.fill('#pinNew2', '12')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(400)
+    check('PIN: 4자리 미만 거부', '4~6자리' in p3.inner_text('#pinErr'), p3.inner_text('#pinErr'))
+    p3.fill('#pinNew', '1234')
+    p3.fill('#pinNew2', '4321')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(400)
+    check('PIN: 확인 불일치 거부', '일치하지 않아요' in p3.inner_text('#pinErr'), p3.inner_text('#pinErr'))
+    p3.fill('#pinNew2', '1234')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(700)
+    s3 = state(p3)
+    check('PIN: 설정됨(4자리)', s3['pinSet'] is True and s3['pinLen'] == 4, s3['pinLen'])
+    pin_raw = s3['pinStored']
+    check('PIN: 평문 저장 안 함', '1234' not in pin_raw, pin_raw)
+    check('PIN: SHA-256 해시(64자 hex)로 저장', re.search(r'"hash":"[0-9a-f]{64}"', pin_raw) is not None, pin_raw)
+    calc = p3.evaluate("crypto.subtle.digest('SHA-256', new TextEncoder().encode('hms-pin-v1:1234'))"
+                       ".then(b => Array.from(new Uint8Array(b)).map(x => x.toString(16).padStart(2, '0')).join(''))")
+    check('PIN: 해시가 SHA-256 결과와 일치', json.loads(pin_raw).get('hash') == calc, (json.loads(pin_raw).get('hash'), calc))
+    check('PIN: 설정 화면 상태 표시', '설정됨' in p3.inner_text('.screen') and 'PIN 변경' in p3.inner_text('.screen'))
+    check('PIN: 앱바 잠금 버튼', p3.locator('[data-act="lock-now"]').count() >= 1)
+
+    p3.reload(wait_until='networkidle')
+    p3.wait_for_timeout(800)
+    s3 = state(p3)
+    check('PIN: 새로고침하면 잠금', s3['locked'] is True, s3['locked'])
+    check('PIN: 잠금 화면 표시', p3.locator('.lockwrap').count() == 1)
+    check('PIN: 잠금 중 본문 미렌더', p3.eval_on_selector('#screen', 'el => el.innerHTML.trim().length') == 0)
+    check('PIN: 잠금 중 자료 텍스트 없음',
+          SEC_HOSP not in p3.inner_text('body') and '보안 점검 카테고리' not in p3.inner_text('body'))
+    p3.screenshot(path=os.path.join(OUT_DIR, 'live_pin_lock.png'))
+    for k in '9999':
+        p3.click('[data-act="pin-key"][data-k="%s"]' % k)
+    p3.wait_for_timeout(900)
+    check('PIN: 잘못된 PIN 거부', state(p3)['locked'] is True and '맞지 않아요' in p3.inner_text('#lockErr'), p3.inner_text('#lockErr'))
+    check('PIN: 잘못된 PIN 후에도 본문 미노출', p3.eval_on_selector('#screen', 'el => el.innerHTML.trim().length') == 0)
+    for k in '1234':
+        p3.click('[data-act="pin-key"][data-k="%s"]' % k)
+    p3.wait_for_timeout(1000)
+    check('PIN: 올바른 PIN으로 해제', state(p3)['locked'] is False and p3.inner_text('h1') == '병원경영스터디')
+    p3.click('[data-act="lock-now"]')
+    p3.wait_for_timeout(500)
+    check('PIN: 즉시 잠금 버튼', state(p3)['locked'] is True and p3.locator('.lockwrap').count() == 1)
+    for k in '1234':
+        p3.click('[data-act="pin-key"][data-k="%s"]' % k)
+    p3.wait_for_timeout(900)
+    check('PIN: 즉시 잠금 해제', state(p3)['locked'] is False)
+    # 키보드 입력으로도 해제
+    p3.click('[data-act="lock-now"]')
+    p3.wait_for_timeout(400)
+    p3.keyboard.type('1234')
+    p3.wait_for_timeout(900)
+    check('PIN: 키보드 입력으로 해제', state(p3)['locked'] is False)
+
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="pin-change"]')
+    p3.wait_for_timeout(300)
+    p3.fill('#pinCur', '9999')
+    p3.fill('#pinNew', '5678')
+    p3.fill('#pinNew2', '5678')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(700)
+    check('PIN: 변경 시 현재 PIN 확인', '지금 PIN이 맞지 않아요' in p3.inner_text('#pinErr'), p3.inner_text('#pinErr'))
+    p3.fill('#pinCur', '1234')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(800)
+    check('PIN: 변경 저장', state(p3)['pinSet'] is True and '설정됨' in p3.inner_text('.screen'))
+    p3.reload(wait_until='networkidle')
+    p3.wait_for_timeout(700)
+    for k in '5678':
+        p3.click('[data-act="pin-key"][data-k="%s"]' % k)
+    p3.wait_for_timeout(1000)
+    check('PIN: 변경한 PIN으로 해제', state(p3)['locked'] is False)
+    p3.click('[data-act="nav"][data-view="settings"]')
+    p3.wait_for_timeout(300)
+    p3.click('[data-act="pin-remove"]')
+    p3.wait_for_timeout(300)
+    p3.fill('#pinCur', '5678')
+    p3.click('[data-act="pin-save"]')
+    p3.wait_for_timeout(700)
+    check('PIN: 해제', state(p3)['pinSet'] is False and state(p3)['pinStored'] == '')
+    p3.reload(wait_until='networkidle')
+    p3.wait_for_timeout(700)
+    check('PIN: 해제 후 잠금 없음', state(p3)['locked'] is False and p3.inner_text('h1') == '병원경영스터디')
+    check('보안 흐름 콘솔 에러 0건', len(sec_console) == 0, sec_console[:5])
+    check('보안 흐름 페이지 예외 0건', len(sec_errors) == 0, sec_errors[:5])
+    c3.close()
+
+
+def report():
+    passed = sum(1 for _, ok, _ in results if ok)
+    print('\n===== 결과: %d / %d 통과 =====' % (passed, len(results)))
+    failures = [(n, e) for n, ok, e in results if not ok]
+    if failures:
+        print('실패 항목:')
+        for n, e in failures:
+            print(' -', n, '::', e)
+        return 1
+    return 0
+
+
 def main():
     console_errors = []
     page_errors = []
@@ -287,26 +715,6 @@ def main():
         pg.on('console', lambda m: console_errors.append(m.text) if m.type == 'error' else None)
         pg.on('pageerror', lambda e: page_errors.append(str(e)))
         pg.on('requestfailed', lambda r: failed_requests.append(r.url + ' :: ' + str(r.failure)))
-
-        def handle_gemini(route):
-            req = route.request
-            headers = {'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json'}
-            if req.method == 'OPTIONS':
-                route.fulfill(status=204, headers=headers)
-                return
-            if 'generateContent' in req.url:
-                time.sleep(0.4)  # 생성 대기 화면을 확인할 수 있게 약간 지연
-                prompt, cfg = prompt_of(req.post_data)
-                captured.append({'prompt': prompt, 'schema': cfg.get('responseSchema'), 'temperature': cfg.get('temperature')})
-                body = {'candidates': [{'content': {'parts': [{'text': json.dumps(
-                    hist_response(prompt) if '[오늘 적은 메모]' in prompt else
-                    variant_response(prompt) if '[내 지식 노트]' in prompt else
-                    interpret_response(prompt) if '[해석 규칙' in prompt else
-                    gen_response(prompt),
-                    ensure_ascii=False)}]}, 'finishReason': 'STOP'}]}
-                route.fulfill(status=200, headers=headers, body=json.dumps(body, ensure_ascii=False))
-            else:
-                route.fulfill(status=200, headers=headers, body=json.dumps({'name': 'models/gemini-2.5-flash', 'displayName': 'Gemini 2.5 Flash'}))
 
         pg.route('**/generativelanguage.googleapis.com/**', handle_gemini)
 
@@ -335,7 +743,7 @@ def main():
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
         check('설정 화면', pg.inner_text('h1') == '설정')
-        check('버전 표시 1.4.0', '1.4.0' in pg.inner_text('.screen'))
+        check('버전 표시 1.5.0', '1.5.0' in pg.inner_text('.screen'))
         check('출제 범위 안내', '내 자료만 사용' in pg.inner_text('.screen'))
         pg.fill('#apiKeyInput', TEST_KEY)
         pg.click('[data-act="save-key"]')
@@ -609,8 +1017,11 @@ def main():
         pg.wait_for_timeout(200)
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
+        pg.click('[data-act="export-open"]')
+        pg.wait_for_timeout(250)
+        check('백업 내보내기 모달', pg.locator('#expPw').count() == 1 and '암호화해서 내보내기' in pg.inner_text('.dialog'))
         with pg.expect_download() as dl_info:
-            pg.click('[data-act="export-data"]')
+            pg.click('[data-act="export-plain"]')
         download = dl_info.value
         export_path = os.path.join(OUT_DIR, 'tools', '_export_test.json')
         download.save_as(export_path)
@@ -860,8 +1271,10 @@ def main():
         pg.wait_for_timeout(250)
         pg.click('[data-act="nav"][data-view="settings"]')
         pg.wait_for_timeout(250)
+        pg.click('[data-act="export-open"]')
+        pg.wait_for_timeout(250)
         with pg.expect_download() as dl_info2:
-            pg.click('[data-act="export-data"]')
+            pg.click('[data-act="export-plain"]')
         export2 = os.path.join(OUT_DIR, 'tools', '_export_hosp.json')
         dl_info2.value.save_as(export2)
         exp2 = json.load(open(export2, encoding='utf-8'))
@@ -963,8 +1376,8 @@ def main():
         check('manifest 이름', manifest.get('name') == '병원경영스터디', manifest.get('name'))
         check('manifest short_name', manifest.get('short_name') == '병원경영스터디', manifest.get('short_name'))
         sw_text = pg.evaluate("fetch('./sw.js').then(r => r.text())")
-        check('서비스 워커 캐시 버전 갱신', 'hms-v1.4.0' in sw_text)
-        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.4.0', pg.evaluate('window.HMS.version'))
+        check('서비스 워커 캐시 버전 갱신', 'hms-v1.5.0' in sw_text)
+        check('앱 버전 일치', pg.evaluate('window.HMS.version') == '1.5.0', pg.evaluate('window.HMS.version'))
         check('샘플 스크립트 제거', 'samples.js' not in sw_text)
         try:
             urllib.request.urlopen(BASE_URL.rstrip('/') + '/assets/samples.js', timeout=20)
@@ -983,7 +1396,7 @@ def main():
             sw_ok = False
         check('서비스 워커 제어', sw_ok)
         caches = pg.evaluate("caches.keys()")
-        check('앱 셸 캐시 v1.4.0', any('hms-v1.4.0' in c for c in caches), caches)
+        check('앱 셸 캐시 v1.5.0', any('hms-v1.5.0' in c for c in caches), caches)
 
         failures_before_offline = list(failed_requests)
         ctx.set_offline(True)
@@ -1062,18 +1475,20 @@ def main():
                 check('마이그레이션: 샘플만 있으면 빈 상태', '내 첫 업무 메모 추가하기' in p2.inner_text('.screen'))
             c2.close()
 
+        if os.environ.get('HMS_SKIP_SEC') != '1':
+            run_security_section(browser)
+
         browser.close()
 
-    passed = sum(1 for _, ok, _ in results if ok)
-    print('\n===== 결과: %d / %d 통과 =====' % (passed, len(results)))
-    failures = [(n, e) for n, ok, e in results if not ok]
-    if failures:
-        print('실패 항목:')
-        for n, e in failures:
-            print(' -', n, '::', e)
-        return 1
-    return 0
+    return report()
 
 
 if __name__ == '__main__':
+    # HMS_SEC_ONLY=1 이면 보안 파트만 실행합니다(전체 실행이 한 번에 끝나지 않는 환경용).
+    if os.environ.get('HMS_SEC_ONLY') == '1':
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=['--force-color-profile=srgb'])
+            run_security_section(browser)
+            browser.close()
+        sys.exit(report())
     sys.exit(main())
