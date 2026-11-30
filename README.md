@@ -173,10 +173,10 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트와 responseSch
 - **병원별 히스토리(v1.4.0 / v1.5.1 정리)**: 병원 추가·수정·삭제, 목록 카드(병원명·진료과·담당자/메모·태그·최근 기록·기록 수), 목록 요약 `N곳 · 기록 N건`, 할 일 배지·할 일 모아보기·할 일 입력이 **없는지** 확인, 병원명/진료과/태그 검색, 상세 기본 정보(지표 2킸·할 일 모아보기 없음), `바로 저장`(날짜 기본 오늘·구분 5종), 기록 수정(날짜·구분·본문), 태그 필터·병원 내 검색, `AI로 정리 후 저장`(확인 화면·원문 대조·수정 후 저장), 카드에서 바로 삭제(확인창·취소), 히스토리 프롬프트·스키마(date/tag/summary 3필드·tag 5종 enum·temperature 0.3), 구버전 `todos` 데이터 호환, 백업에 병원 포함·복원, 병원 데이터 없는 구버전 백업 가져오기 호환
 - **보안 4종(v1.5.0)**: PIN 설정(4자리 미만·확인 불일치 거부)·SHA-256 해시 저장(평문 없음, 해시값 직접 대조)·새로고침 시 잠금·잠금 중 본문 미렌더·오답 거부·정답 해제·키보드 입력·즉시 잠금·PIN 변경/해제, 암호화 백업({encrypted,version,salt,iv,data}·PBKDF2+AES-GCM·평문 노출 없음·짧은 비번/불일치 거부·틀린 비번 거부 후 복원·평문 백업 호환), 외부 전송 차단(배지·Gemini 요청 0건·`fetch` 외부 도메인 거부·직접 만들기/바로 저장/로컬 학습 정상), 민감정보 가상(병원명·담당자·전화·이메일·사업자번호·본문 속 패턴·편집 폼 원본 유지·저장 데이터 원본 유지·키 표시 가림)
 
-**2026-11-30 라이브 검증: 330 / 330 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `b79e927`). 일반 흐름 247개 + 보안 4종 83개이며, 로컬 서버에서도 같은 330개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
+**2026-11-30 라이브 검증: 327 / 327 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `7a7a3fc`). 일반 흐름 243개 + 보안 4종 84개이며, 로컬 서버에서도 같은 327개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
 검증 스크린샷: `live_pin_lock.png`(PIN 잠금 화면) · `live_masked.png`(민감정보 가상) · `live_offline_mode.png`(외부 전송 차단) · `live_security_settings.png`(보안 설정) · `live_hospitals.png`(병원 목록) · `live_hospital_detail.png`(병원 상세) · `live_confirm.png` · `live_home.png` · `live_study.png`.
 
-한 번에 끝나지 않는 환경에서는 `HMS_SKIP_SEC=1 python3 tools/verify_live.py`(일반 흐름만)와 `HMS_SEC_ONLY=1 python3 tools/verify_live.py`(보안만)로 나눠 실행할 수 있습니다. 나누지 않으면 전체 330개를 연속으로 검사합니다.
+한 번에 끝나지 않는 환경에서는 `HMS_SKIP_SEC=1 python3 tools/verify_live.py`(일반 흐름만)와 `HMS_SEC_ONLY=1 python3 tools/verify_live.py`(보안만)로 나눠 실행할 수 있습니다. 나누지 않으면 전체 327개를 연속으로 검사합니다.
 
 ```bash
 python3 tools/verify_live.py
