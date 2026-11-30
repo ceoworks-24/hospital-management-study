@@ -1089,6 +1089,18 @@
     '</button>';
   }
 
+  function hubMemoRow(deck, memo) {
+    var first = splitLines(memo.text || '')[0] || '';
+    var search = [deck.title, memo.title || '', memo.summary || '', first].join(' ').toLowerCase();
+    return '<button class="hub-note hub-memo" data-act="open-deck" data-deck="' + deck.id + '" data-search="' + esc(search) + '">' +
+      '<span class="hn-top"><span class="hn-cat memo">' + esc(deck.title) + ' · 메모</span>' +
+        '<span class="hn-date">' + esc(dateLabel(String(memo.addedAt || '').slice(0, 10))) + '</span></span>' +
+      '<span class="hn-t">' + esc(dispText(memo.title || '메모')) + '</span>' +
+      (first ? '<span class="hn-s">' + esc(dispText(first)) + '</span>' : '') +
+      '<span class="hn-m">' + icon('note', 11) + ' 원문 메모' + (memo.summary ? ' · 한 줄 정리 있음' : '') + '</span>' +
+    '</button>';
+  }
+
   function heroEmpty() {
     return '<section class="hero fade-in">' +
       '<div class="hero-top"><div style="flex:1;min-width:0">' +
@@ -1223,25 +1235,37 @@
     } else {
       all.forEach(function (x) { h += hubNoteRow(x.deck, x.note); });
     }
-    h += '<p class="muted" id="noteEmpty" style="margin-top:12px" hidden>조건에 맞는 지식 노트가 없어요.</p>';
+    h += '<p class="muted" id="noteEmpty" style="margin-top:12px" hidden>조건에 맞는 지식이 없어요.</p>';
+
+    var memosAll = [];
+    db.decks.forEach(function (d) { (d.memos || []).forEach(function (m) { memosAll.push({ deck: d, memo: m }); }); });
+    memosAll.sort(function (a, b) { return String((b.memo.addedAt || '')).localeCompare(String((a.memo.addedAt || ''))); });
+    if (memosAll.length) {
+      h += '<div class="sec-head"><h3>원문 메모</h3><span class="muted" id="memoCountText">' + memosAll.length + '개</span></div>';
+      memosAll.forEach(function (x) { h += hubMemoRow(x.deck, x.memo); });
+    }
+
     h += '<div class="sec-head"><h3>지식 허브 안내</h3></div><p class="muted">노트를 누르면 그 카테고리로 가서 내용을 고치거나 복습할 수 있어요. 복습은 <b>전체 지식 복습 시작</b>에서 쌓인 노트 전체를 섞어 매번 새 문제로 나옵니다.</p>';
     return h;
   }
 
   function applyKnowledgeFilter() {
     var q = String(ui.knowledgeSearch || '').trim().toLowerCase();
-    var n = 0;
+    var n = 0, m = 0;
     Array.prototype.forEach.call(document.querySelectorAll('.hub-note'), function (el) {
       var show = !q || (el.getAttribute('data-search') || '').indexOf(q) >= 0;
       el.hidden = !show;
-      if (show) n += 1;
+      if (!show) return;
+      if (el.classList.contains('hub-memo')) m += 1; else n += 1;
     });
     var c = document.getElementById('noteCount');
-    if (c) c.textContent = String(n);
+    if (c) c.textContent = String(n + m);
     var ct = document.getElementById('noteCountText');
     if (ct) ct.textContent = n + '개';
+    var mt = document.getElementById('memoCountText');
+    if (mt) mt.textContent = m + '개';
     var e = document.getElementById('noteEmpty');
-    if (e) e.hidden = n > 0;
+    if (e) e.hidden = (n + m) > 0;
   }
   /* ============================================================
      주제 상세

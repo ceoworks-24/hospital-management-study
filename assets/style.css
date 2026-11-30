@@ -605,3 +605,4 @@ body.is-locked{background:#0F172A}
 }
 .note-draft{border-bottom:1px dashed var(--slate-200)}
 .note-draft textarea{resize:vertical}
+.hn-cat.memo{background:var(--amber-soft); color:var(--amber)}
