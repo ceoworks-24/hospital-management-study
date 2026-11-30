@@ -6,7 +6,16 @@
 - **저장소**: https://github.com/ceoworks-24/hospital-management-study
 - 화면 기준: 390 × 844 (Galaxy S23+). 데스크톱에서는 중앙 모바일 프레임으로 표시됩니다.
 - 외부 CDN·폰트·이미지 의존성 없음. 정적 파일만으로 동작합니다.
-- 현재 버전 **1.5.1** (서비스 워커 캐시 `hms-v1.5.1`)
+- 현재 버전 **1.5.2** (서비스 워커 캐시 `hms-v1.5.2`)
+
+## v1.5.2에서 달라진 점 — Gemini 모델을 키에 맞춰 찾아 쓴다
+
+키에 없는(또는 제공이 끝난) 모델을 골라 두었을 때 `선택한 모델을 찾을 수 없어요`로 막히던 문제를 고쳤습니다.
+
+1. **자동 폴백** — AI 호출이 404 / `is not found for API version` 을 받으면 `v1beta/models` 목록에서 `supportedGenerationMethods`에 `generateContent`가 있는 모델만 받아 옵니다(임베딩·이미지·TTS 모델 제외). `flash` 최신 안정 → `flash-lite` → `pro` → 그 밖의 gemini 텍스트 모델 순으로 **자동 재시도**하고, 성공하면 설정의 모델도 그 모델로 바꾼 뒤 `지원되는 모델(xxx)로 자동 연결했어요` 토스트로 알립니다.
+2. **설정의 `사용 가능한 모델 불러오기`** — 누르면 이 키에서 실제로 돌아가는 모델만 목록에 담고(확인된 모델 표시·개수 안내), 지금 고른 모델이 목록에 없으면 동작하는 모델로 맞춰 줍니다. 확인된 목록은 `localStorage`에 남아 다음에 열 때도 표시됩니다.
+3. **기본 후보 병합** — `gemini-2.5-flash`·`gemini-2.5-pro`·`gemini-2.5-flash-lite`·`gemini-2.0-flash`·`gemini-2.0-flash-lite` 후보와 키에서 확인된 목록을 합쳐 보여 줘서, 목록을 불러오기 전에도 바로 고를 수 있습니다.
+4. **연결 테스트도 같은 방식** — 선택 모델이 키에 없으면 목록을 받아 실제 동작하는 모델로 확인하고 결과를 알려 줍니다.
 
 ## v1.5.1에서 달라진 점 — 병원 탭은 기록·축적·조회만
 
@@ -77,7 +86,7 @@
 ### 5. 데이터 백업 / PWA
 - 설정 → **JSON 내보내기**(카테고리·메모·노트·카드·퀴즈·간격 반복·기록·병원 히스토리) / **JSON 가져오기** / **전체 초기화**(빈 상태로).
 - API 키는 백업 파일에 포함하지 않습니다.
-- `manifest.webmanifest` + `sw.js`(`hms-v1.5.1`) + PNG/SVG 아이콘. 앱 셸 선캐시, 내비게이션 네트워크 우선 → 오프라인 시 캐시 폴백.
+- `manifest.webmanifest` + `sw.js`(`hms-v1.5.2`) + PNG/SVG 아이콘. 앱 셸 선캐시, 내비게이션 네트워크 우선 → 오프라인 시 캐시 폴백.
 
 ### 6. 병원별 히스토리 (v1.4.0 → v1.5.1에서 할 일 UI 제거)
 - `병원` 탭 → 병원 카드(병원명·진료과·담당자/메모 요약·태그·최근 기록·기록 수) → 병원 상세.
@@ -92,7 +101,7 @@ index.html              앱 셸 (뷰는 JS가 렌더링)
 assets/style.css        화이트/슬레이트 + 인디고 디자인 시스템
 assets/app.js           화면·카테고리 정리·변형 출제·편집·간격 반복·Gemini 호출·백업
 manifest.webmanifest    PWA 매니페스트 (name/short_name: 병원경영스터디)
-sw.js                   서비스 워커 (hms-v1.5.1 캐시)
+sw.js                   서비스 워커 (hms-v1.5.2 캐시)
 icons/                  아이콘 (192/512/180/maskable/SVG)
 tools/make_icons.py     아이콘 생성 스크립트
 tools/verify_live.py    라이브 URL Playwright 검증 스크립트
@@ -158,7 +167,7 @@ git push origin main
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
 Gemini 호출은 응답을 모킹하되, **전송된 프롬프트와 responseSchema를 캡처해 검사**합니다.
 
-- 앱 이름(title·manifest name/short_name·apple title), 앱 버전 1.5.1, 서비스 워커 `hms-v1.5.1` 캐시
+- 앱 이름(title·manifest name/short_name·apple title), 앱 버전 1.5.2, 서비스 워커 `hms-v1.5.2` 캐시
 - 하단 탭 5개(홈·자료함·병원·추가·통계) 순서·390px 균등 폭·가로 넘침 없음
 - 첫 실행 빈 상태(주제 0·샘플 없음·CTA)
 - 메모 → **1단계 AI 해석 확인**(카테고리 추천·`[확인 필요]`·확인 질문·직접 수정·`다시 입력`) → `이 내용 맞아요` → 2단계 미리보기(카테고리 선택) → 새 카테고리 저장 → 같은 카테고리에 두 번째 메모 누적
@@ -171,12 +180,13 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트와 responseSch
 - 통계·백업(스키마 v2)·PWA·오프라인
 - v1 샘플 마이그레이션(샘플 제거, 사용자 자료 보존)
 - **병원별 히스토리(v1.4.0 / v1.5.1 정리)**: 병원 추가·수정·삭제, 목록 카드(병원명·진료과·담당자/메모·태그·최근 기록·기록 수), 목록 요약 `N곳 · 기록 N건`, 할 일 배지·할 일 모아보기·할 일 입력이 **없는지** 확인, 병원명/진료과/태그 검색, 상세 기본 정보(지표 2킸·할 일 모아보기 없음), `바로 저장`(날짜 기본 오늘·구분 5종), 기록 수정(날짜·구분·본문), 태그 필터·병원 내 검색, `AI로 정리 후 저장`(확인 화면·원문 대조·수정 후 저장), 카드에서 바로 삭제(확인창·취소), 히스토리 프롬프트·스키마(date/tag/summary 3필드·tag 5종 enum·temperature 0.3), 구버전 `todos` 데이터 호환, 백업에 병원 포함·복원, 병원 데이터 없는 구버전 백업 가져오기 호환
+- **Gemini 모델 자동 탐색·폴백(v1.5.2)**: 키에 없는 모델을 설정해 두면 첫 generateContent가 404(`is not found for API version`)를 받고, `v1beta/models` 목록에서 `supportedGenerationMethods`에 `generateContent`가 있는 모델만 골라(임베딩·이미지 제외) flash 최신 안정 → 다른 gemini 텍스트 모델 순으로 자동 재시도, 성공한 모델로 설정·localStorage 자동 갱신과 ‘지원되는 모델(xxx)로 자동 연결했어요’ 토스트, 재시도 후 1단계 확인 화면까지 정상 진행. 설정의 ‘사용 가능한 모델 불러오기’(확인된 모델만 선택지에 표시·개수 안내), ‘연결 테스트’도 없는 모델이면 실제 동작하는 모델로 바꿔 안내, 기본 후보(gemini-2.5-flash·2.5-pro·2.0-flash 등)와 키에서 확인된 목록 병합
 - **보안 4종(v1.5.0)**: PIN 설정(4자리 미만·확인 불일치 거부)·SHA-256 해시 저장(평문 없음, 해시값 직접 대조)·새로고침 시 잠금·잠금 중 본문 미렌더·오답 거부·정답 해제·키보드 입력·즉시 잠금·PIN 변경/해제, 암호화 백업({encrypted,version,salt,iv,data}·PBKDF2+AES-GCM·평문 노출 없음·짧은 비번/불일치 거부·틀린 비번 거부 후 복원·평문 백업 호환), 외부 전송 차단(배지·Gemini 요청 0건·`fetch` 외부 도메인 거부·직접 만들기/바로 저장/로컬 학습 정상), 민감정보 가상(병원명·담당자·전화·이메일·사업자번호·본문 속 패턴·편집 폼 원본 유지·저장 데이터 원본 유지·키 표시 가림)
 
-**2026-11-30 라이브 검증: 327 / 327 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `7a7a3fc`). 일반 흐름 243개 + 보안 4종 84개이며, 로컬 서버에서도 같은 327개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
+**2026-11-30 라이브 검증: 349 / 349 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `7f84d49`). 일반 흐름 243개 + 보안 4종 84개 + 모델 자동 탐색·폴백 22개이며, 로컬 서버에서도 같은 349개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마를 검증했습니다.
 검증 스크린샷: `live_pin_lock.png`(PIN 잠금 화면) · `live_masked.png`(민감정보 가상) · `live_offline_mode.png`(외부 전송 차단) · `live_security_settings.png`(보안 설정) · `live_hospitals.png`(병원 목록) · `live_hospital_detail.png`(병원 상세) · `live_confirm.png` · `live_home.png` · `live_study.png`.
 
-한 번에 끝나지 않는 환경에서는 `HMS_SKIP_SEC=1 python3 tools/verify_live.py`(일반 흐름만)와 `HMS_SEC_ONLY=1 python3 tools/verify_live.py`(보안만)로 나눠 실행할 수 있습니다. 나누지 않으면 전체 327개를 연속으로 검사합니다.
+한 번에 끝나지 않는 환경에서는 `HMS_SKIP_SEC=1 python3 tools/verify_live.py`(일반 흐름만), `HMS_SEC_ONLY=1 python3 tools/verify_live.py`(보안만), `HMS_MODEL_ONLY=1 python3 tools/verify_live.py`(모델 폴백만)로 나눠 실행할 수 있습니다. 나누지 않으면 전체 349개를 연속으로 검사합니다.
 
 ```bash
 python3 tools/verify_live.py
