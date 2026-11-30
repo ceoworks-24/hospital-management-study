@@ -239,7 +239,7 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · generationC
 - `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 타임아웃 → 다음 빠른 모델 자동 우회 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**2026-11-30 라이브 검증: 302 / 302 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `7f659e8`). 로컬 서버(v2.2.2 파일)에서도 같은 302개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다. 실제 키에서의 응답 속도(2~5초)는 성우 님 기기에서 마지막으로 확인할 항목입니다.
+**2026-11-30 라이브 검증: 302 / 302 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `969e90d`). 로컬 서버(v2.2.2 파일)에서도 같은 302개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다. 실제 키에서의 응답 속도(2~5초)는 성우 님 기기에서 마지막으로 확인할 항목입니다.
 
 검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_ai_settings.png`(AI 모델 설정 · 권장·가장 빠름 표시) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
