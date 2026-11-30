@@ -6,7 +6,19 @@
 - **저장소**: https://github.com/ceoworks-24/hospital-management-study
 - 화면 기준: 390 × 844 (Galaxy S23+). 데스크톱에서는 중앙 모바일 프레임으로 표시됩니다.
 - 외부 CDN·폰트·이미지 의존성 없음. 정적 파일만으로 동작합니다.
-- 현재 버전 **2.2.2** (서비스 워커 캐시 `hms-v2.2.2`)
+- 현재 버전 **2.2.3** (서비스 워커 캐시 `hms-v2.2.3`)
+
+## v2.2.3에서 달라진 점 — Gemini 3.x thinking 끄기 · 최신 모델 우선순위 · AI 정리 디테일 보존
+
+증상: 성우 님 키의 `models.list`에는 `gemini-3.8-flash`·`gemini-3.1-flash-lite`·`gemini-flash-lite-latest` 같은 3.x 모델이 열려 있는데(2.0-flash는 404), 앱이 구형·404 후보를 앞세우고 3.x에는 thinking을 끄지 않아 응답이 10초 넘게 걸렸습니다. 같은 때 AI 정리가 원문의 위치·개원·인원·진료시간·동행자·매출 같은 디테일을 버리고 뻔한 5줄 요약으로 줄어드는 문제도 함께 고쳤습니다.
+
+1. **thinking 끄기를 3.x까지 확대** — `stopsThinking(model)`이 `gemini-2.5`·`gemini-3.x`의 flash/flash-lite 계열(`gemini-3.8-flash`, `gemini-3.1-flash-lite`, `gemini-flash-lite-latest`, `gemini-flash-latest` 등)에 `thinkingConfig: { thinkingBudget: 0 }`을 보냅니다(pro·transcribe·customtools 제외). 지식 추가·복습 출제·병원 기록·연결 테스트의 8토큰 `generateContent`(probeGenerate)까지 모두 적용됩니다. 400으로 거절하는 모델이면 `thinkingConfig`를 빼고 즉시 같은 모델로 다시 시도하는 안전장치는 그대로입니다.
+2. **키에서 확인된 최신 모델 우선** — `rankModels`는 ① 키에서 확인된 모델(`dynamicModels`)을 먼저, ② 그 안에서 `flash-lite` 최신 → `flash` 최신 → pro 순(예: `gemini-flash-lite-latest` → `gemini-3.1-flash-lite` → `gemini-flash-latest` → `gemini-3.8-flash` → … → `gemini-2.5-pro`)으로 세웁니다. 세대(3.x > 2.5 > 2.0)가 계열보다 앞서므로 2.5 구형이 3.x 최신보다 앞서지 않습니다. 정적 후보에서 404가 나는 `gemini-2.0-flash`·`gemini-2.0-flash-lite`는 뺐습니다.
+3. **기본 모델이 안 되면 바로 갈아타기** — 기본 `gemini-2.5-flash-lite`가 404거나 타임아웃이면 `models.list`를 한 번 받아 이 키에서 확인된 최신 flash-lite/flash로 **바로 바꿔 저장**합니다(초기 상태에서도). 성우 님이 설정에서 직접 고른 3.x 모델은 이 자동 전환이나 예전 `hms.model.v221` 마이그레이션(대상은 `gemini-2.5-flash` 하나뿐)이 **덮어쓰지 않습니다**.
+4. **`models.list` 정리** — `transcribe`·`customtools` 같은 특수 용도 모델을 목록에서 빼 실수로 고르지 않게 했습니다.
+5. **AI 정리 원문 디테일 보존** — `DETAIL_RULES`를 지식 추가·병원 히스토리 프롬프트에 넣어, `keyPoints`를 "3~6개"로 자르지 않고 원문의 사실·수치·인명·일정·기본정보·현황·이슈·과제를 **누락 없이 전부** `[항목명] 내용` 형식(예: `[위치] 경기도 시흥(신천역 6번출구)`, `[인력] 원장 3인(이창희·박민정·주우찬), 직원 10명 → 19명`)으로 담게 했습니다. 신규 병원 `suggestedHospitalNote`에는 위치·개원·진료과·규모·원장·진료시간 같은 핵심 기본정보를 정리합니다. 앱 쪽에서도 저장·수정 시 `keyPoints` 상한을 6~8개에서 24개(항목 300자)로 넓혀 받은 디테일을 잘라 버리지 않습니다.
+6. **HM5M(병원경영표준 5모델) 기준** — Vision(비전·경영구조·조직문화·수익분석, KPI 매출·지출·수익) · Marketing(온·오프라인 마케팅, ROAS) · CRM(예약·상담·재내원·소개, 전환율) · HR(업무매뉴얼·채용·교육·보상, 생산성) · CS(친절도·고객만족·CS교육·코칭, NPS)를 **분류·구조화 관점으로만** 참고합니다. 새 카테고리 이름에 중심 모듈을 앞세우고(예: "CRM · 예약·재내원"), 병원 히스토리 `keyPoints`에는 `[Vision]`·`[Marketing]`·`[CRM]`·`[HR]`·`[CS]` 태그를 자연스럽게 붙이도록 지시했습니다. 원문에 없는 내용을 틀에 맞춰 만들어 넣지 않는 `GROUNDING_RULES`는 그대로입니다.
+7. **그대로 유지** — responseSchema 미전송·타임아웃 25초(15·20문항 35초)·503 혼잡 우회·지식 허브·복습 문제 수·병원 막 메모·보안 4종·안드로이드 뒤로가기·백업·PWA 오프라인.
 
 ## v2.2.2에서 달라진 점 — Gemini 응답 속도 최적화 (responseSchema 제거 · 타임아웃 25초)
 
@@ -161,7 +173,7 @@ index.html              앱 셸 (뷰는 JS가 렌더링)
 assets/style.css        화이트/슬레이트 + 인디고 디자인 시스템
 assets/app.js           화면 · 지식 허브 · 복습 출제 · Gemini 호출 · 간격 반복 · 보안 · 백업
 manifest.webmanifest    PWA 매니페스트 (name/short_name: 병원경영스터디)
-sw.js                   서비스 워커 (hms-v2.2.2 캐시)
+sw.js                   서비스 워커 (hms-v2.2.3 캐시)
 icons/                  아이콘 (192/512/180/maskable/SVG)
 tools/make_icons.py     아이콘 생성 스크립트
 tools/verify_live.py    라이브 URL Playwright 검증 스크립트
@@ -213,11 +225,18 @@ tools/verify_live.py    라이브 URL Playwright 검증 스크립트
 `tools/verify_live.py` — Playwright(Chromium) 390×844 모바일 뷰포트로 URL을 열어 확인합니다.
 Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · generationConfig**를 캡처해 검사합니다(responseSchema가 전혀 전송되지 않는지 포함).
 
-- 앱 이름 · 버전 2.2.2 · 서비스 워커 `hms-v2.2.2` 캐시 · 기본 타임아웃 25초(15·20문항 35초)
+- 앱 이름 · 버전 2.2.3 · 서비스 워커 `hms-v2.2.3` 캐시 · 기본 타임아웃 25초(15·20문항 35초)
 - AI 응답 속도(v2.2.2): 모든 AI 요청에 `responseSchema` 없음 · `responseMimeType: application/json` · 프롬프트의 필드·타입·enum JSON 지시 ·
   연결 테스트가 가벼운 `generateContent`까지 보내고 응답 시간(초)을 표시
-- AI 타임아웃 자동 우회(v2.2.1): 기본 모델 flash-lite · 기본 타임아웃 25초 · 모델 순위 flash-lite → 2.0-flash → 2.5-flash ·
-  설정 모델 목록의 권장·가장 빠름/빠른 응답 표시 · 첫 모델 지연 → 다음 빠른 모델(2.0-flash) 자동 우회 성공과 지연 안내 토스트 ·
+- Gemini 3.x 모델(v2.2.3): 키에서 확인된 모델 우선 정렬(flash-lite 최신 → flash 최신, 3.x > 2.5) · `gemini-3.8-flash` 선택 시
+  `thinkingBudget: 0` 전송과 한 번에 성공 · 연결 테스트의 8토큰 `generateContent`에도 `thinkingBudget: 0` ·
+  기본 모델 404/지연 → `models.list` 확인 후 최신 flash-lite로 자동 전환·저장 · 사용자가 고른 3.x는 모델 목록을 불러와도 유지 ·
+  `transcribe`·`customtools` 목록 제외
+- AI 정리 디테일(v2.2.3): 지식·병원 히스토리 프롬프트의 `누락 없이`·`[항목명] 내용`·`개수 제한 없음` 지시 · 12개 `[항목]` 포인트를
+  잘라 버리지 않고 확인 화면·저장 데이터에 그대로 유지 · `suggestedHospitalNote` 기본정보 요약 · HM5M(Vision·Marketing·CRM·HR·CS)
+  참고 기준과 모듈 태그 지시
+- AI 타임아웃 자동 우회(v2.2.1): 기본 모델 flash-lite · 기본 타임아웃 25초 · 모델 순위 flash-lite → 2.5-flash → latest/3.x ·
+  설정 모델 목록의 권장·가장 빠름/빠른 응답 표시 · 첫 모델 지연 → 다음 빠른 모델(2.5-flash) 자동 우회 성공과 지연 안내 토스트 ·
   모든 모델 지연 시 3회 시도 후 한국어 안내·입력 화면 유지 · 예전 기본 모델 자동 이동·목록 유지
 - 병원 막 메모(v2.2.0): 앱바 `+`·본문 버튼 진입 · AI 호출 1회 · 프롬프트에 등록 병원 목록/원문/지어내기 금지 ·
   프롬프트 JSON 지시(병원 매칭·신규 5필드 + 날짜·구분·제목·요약·핵심 포인트) · `thinkingBudget: 0`
@@ -239,7 +258,7 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · generationC
 - `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 타임아웃 → 다음 빠른 모델 자동 우회 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**2026-11-30 라이브 검증: 302 / 302 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `969e90d`). 로컬 서버(v2.2.2 파일)에서도 같은 302개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·generationConfig를 검증했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다. 실제 키에서의 응답 속도(2~5초)는 성우 님 기기에서 마지막으로 확인할 항목입니다.
+**2026-11-30 라이브 검증: 354 / 354 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `a6c8eda`). 로컬 서버(v2.2.3 파일)에서도 같은 354개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·generationConfig를 검증했습니다. 3.x 구간은 모킹한 `models.list`에 `gemini-3.8-flash`·`gemini-3.1-flash-lite`·`gemini-flash-lite-latest`만 두고, 선택한 모델로 호출되는지와 `thinkingBudget: 0`이 실리는지, 기본 모델 404·타임아웃 때 자동 전환·저장되는지, 사용자가 고른 3.x가 유지되는지를 확인했습니다. 타임아웃 우회는 첫 모델의 응답을 의도적으로 보류해 `AbortError`를 만들고 다음 모델로 넘어가는지 확인했습니다. 실제 키에서의 응답 속도와 3.x thinking 실제 동작은 성우 님 기기에서 마지막으로 확인할 항목입니다.
 
 검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_ai_settings.png`(AI 모델 설정 · 권장·가장 빠름 표시) · `live_histadd.png`(병원 막 메모 입력) · `live_histadd_confirm.png`(병원 매칭·구조화 확인) · `live_histadd_pick.png`(기존 병원 검색·선택) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
