@@ -143,7 +143,9 @@ Gemini 호출은 응답을 모킹하되, **전송된 프롬프트 · responseSch
 - `thinkingConfig` 400 거절 → 자동 제외 재시도 성공 / 22초 타임아웃 안내 / 503 2회 → 같은 모델 1회 + 다른 모델 우회
 - 보안 4종 · 병원 탭 히스토리 · 안드로이드 뒤로가기 · 암호화/평문 백업 · PWA 오프라인 재로드
 
-**검증 결과**: `(라이브 실행 후 기입)`
+**2026-11-30 라이브 검증: 166 / 166 통과** (https://ceoworks-24.github.io/hospital-management-study/, 커밋 `c3bf7a5`). 로컬 서버에서도 같은 166개 항목을 통과했습니다. 실제 Gemini 키로는 생성하지 않았고 응답을 모킹해 UI 흐름과 전송 프롬프트·스키마·generationConfig를 검증했습니다.
+
+검증 스크린샷: `live_home.png`(지식 허브 홈) · `live_knowledge.png`(카테고리 지식 노트) · `live_confirm.png`(AI 정리 확인) · `live_note_editor.png`(노트 수정·카테고리 이동) · `live_study.png`(전체 지식 복습) · `live_pin_lock.png` · `live_masked.png` · `live_offline_mode.png` · `live_security_settings.png` · `live_hospitals.png` · `live_hospital_detail.png`.
 
 ```bash
 python3 tools/verify_live.py                 # 라이브 URL
